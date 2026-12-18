@@ -20,10 +20,9 @@ Coordinates are game meters, x east, y north. Data: data/manifest.json and the f
 Results follow the Google Geocoding API (reverse geocoding): one result per level, most specific
 first, each with address_components {long_name, short_name, types}, formatted_address, types and
 geometry {location, location_type, bounds, viewport}; bounds and viewport are boxes
-{northeast: [x, y], southwest: [x, y]}, never polygons. gtadb extensions on components: gtadb_ours (true where the
-value was made by us from level-6 cells, not taken from a game shape), gtadb_approximate (premise
-outline only approximate), gtadb_piece (index of the geocoding piece), gtadb_land (land mask at the
-point, null without it).
+{northeast: [x, y], southwest: [x, y]}, never polygons. Additions on components: community (a name given by the
+community, not taken from the game), approximate (premise outline only approximate). Forward results for landmarks:
+irl_address (the real-life address).
 
 Formatted address: "[<plus code> if no landmark], <premise>, <neighborhood>, <district>, <locality or territory>, LE <postal code>,
 USA". The county, the colloquial area and natural features on land are components, not printed
@@ -219,6 +218,12 @@ inside Leonida; outside: the water body alone (or "International waters").
         }
     }
 
+    // an address component as Places (New) writes it: {longText, shortText, types} (Geocoding: long_name, short_name)
+    const placeComponent = ({long_name, short_name, ...rest}) => ({longText: long_name, shortText: short_name, ...rest})
+
+    // coordinates to the millimeter (the landmark file has full doubles)
+    const mm = p => p.map(c => Math.round(c * 1000) / 1000)
+
     // ---------------------------------------------------------------- loading
     async function fetchData(base, file, binary) {
         const url = base + file
@@ -373,7 +378,7 @@ inside Leonida; outside: the water body alone (or "International waters").
             const d = this.options.landmarkDistance
             const out = {
                 id, displayName: {text: p.name},
-                formattedAddress: own ? own.formatted_address : "", addressComponents: own ? own.address_components : [],
+                formattedAddress: own ? own.formatted_address : "", addressComponents: own ? own.address_components.map(placeComponent) : [],
                 location: p.point, viewport: box([p.point[0] - d, p.point[1] - d, p.point[0] + d, p.point[1] + d]),
                 plusCode: {globalCode: encodePlusCode(p.point[0], p.point[1])},
                 types: p.category ? [p.category, "point_of_interest", "establishment"] : ["point_of_interest", "establishment"],
@@ -387,7 +392,7 @@ inside Leonida; outside: the water body alone (or "International waters").
                 out.photos.push({name: `places/${id}/photos/ig`, widthPx: lm.ig_photo_size[0], heightPx: lm.ig_photo_size[1],
                                  authorAttributions: attribution})
             if (lm && (lm.rl_address || lm.rl_coordinates || lm.rl_photo_size)) {
-                out.gtadb_realLife = {formattedAddress: lm.rl_address || null,
+                out.realLife = {formattedAddress: lm.rl_address || null,
                     location: lm.rl_coordinates ? {latitude: lm.rl_coordinates[0], longitude: lm.rl_coordinates[1]} : null,
                     photos: lm.rl_photo_size ? [{name: `places/${id}/photos/rl`, widthPx: lm.rl_photo_size[0],
                                                  heightPx: lm.rl_photo_size[1], authorAttributions: attribution}] : []}
@@ -516,6 +521,26 @@ inside Leonida; outside: the water body alone (or "International waters").
                 .slice(0, limit).map(x => Object.fromEntries(Object.entries(x[3]).filter(([k]) => !k.startsWith("_"))))
         }
 
+        // Google's Autocomplete (New): the search hits as suggestions, each a placePrediction with placeId,
+        // text, structuredFormat and types, plus the Place fields location and viewport (and for places
+        // iconMaskBaseUri, iconBackgroundColor). Details of a place: place(placeId).
+        autocomplete(input, limit) {
+            return {suggestions: this.search(input, limit).map(h => {
+                const p = this.pointById.get(h.id)
+                const types = p ? (p.category ? [p.category, ...TYPES.point_of_interest] : TYPES.point_of_interest)
+                    : TYPES[h.type] || [h.type]
+                const prediction = {placeId: h.id, text: {text: [h.name, h.detail].filter(Boolean).join(", ")},
+                                    structuredFormat: {mainText: {text: h.name}}, types,
+                                    location: h.point, viewport: box(h.bounds)}
+                if (h.detail) prediction.structuredFormat.secondaryText = {text: h.detail}
+                if (h.iconMaskBaseUri) {
+                    prediction.iconMaskBaseUri = h.iconMaskBaseUri
+                    prediction.iconBackgroundColor = h.iconBackgroundColor
+                }
+                return {placePrediction: prediction}
+            })}
+        }
+
         // forward geocoding: the search hits as Google-style results (the reverse lookup at the hit's
         // point gives the address components; bounds are the hit's own)
         geocodeAddress(address, limit) {
@@ -531,7 +556,7 @@ inside Leonida; outside: the water body alone (or "International waters").
                     r.address_components = r.address_components.filter(c => c.types[0] !== "plus_code")
                     r.formatted_address = this.format(r.address_components)
                 }
-                if (h.rl_address) r.gtadb_rl_address = h.rl_address
+                if (h.rl_address) r.irl_address = h.rl_address
                 r.geometry.location = h.point
                 r.geometry.bounds = r.geometry.viewport = box(h.bounds)
                 r.place_id = h.id
@@ -597,7 +622,7 @@ inside Leonida; outside: the water body alone (or "International waters").
                 const tagNames = landmarks.tags || null
                 for (const [id, v] of Object.entries(items)) {
                     this.landmarks.set(id, {
-                        id, ig_address: v[0] || "", ig_coordinates: v[1] || null, ig_photo_size: v[2] || null,
+                        id, ig_address: v[0] || "", ig_coordinates: v[1] ? mm(v[1]) : null, ig_photo_size: v[2] || null,
                         rl_address: v[3] || "", rl_coordinates: v[4] || null, rl_photo_size: v[5] || null,
                         tags: (v[6] || []).map(x => typeof x === "number" && tagNames ? tagNames[x] : x),
                         ig_photo: v[2] ? `https://raw.githubusercontent.com/rolux/gtadb.org/main/map/photos/6/${id},ig.jpg` : null,
@@ -611,7 +636,7 @@ inside Leonida; outside: the water body alone (or "International waters").
                         q => this.roadNames.has(q) || STREET.test(q))) || null
                     const tags = this.landmarks.get(id).tags.map(s => String(s).toLowerCase().replace(/'/g, ""))
                     const cat = this.resolveCategory(tags)
-                    points.push({id, kind: "landmark", name, point: v[1], street, address: v[0], rl_address: v[3] || "",
+                    points.push({id, kind: "landmark", name, point: mm(v[1]), street, address: v[0], rl_address: v[3] || "",
                                  category: cat.category, icon: cat.icon, enterable: cat.enterable})
                 }
             }
@@ -736,7 +761,7 @@ inside Leonida; outside: the water body alone (or "International waters").
             if (field === "country") return {...COUNTRY, types: TYPES.country}
             if (field === "administrative_area_level_1") return {...STATE, types: TYPES.administrative_area_level_1}
             const c = {long_name: value, short_name: value, types: TYPES[field]}
-            if (this.ours.has(value) && field !== "postal_code") c.gtadb_ours = true
+            if (this.ours.has(value) && field !== "postal_code") c.community = true
             return c
         }
 
@@ -784,7 +809,6 @@ inside Leonida; outside: the water body alone (or "International waters").
             if (!piece) { out.status = "ZERO_RESULTS"; return out }
             const p = piece.props
             const water = this.waterBody(x, y)
-            const onLand = this.isLand(x, y)
             // the hierarchy of this point, most specific first
             const chain = []
             for (const f of LEVELS) if (p[f] !== null && (f !== "natural_feature" || p.administrative_area_level_1))
@@ -823,7 +847,6 @@ inside Leonida; outside: the water body alone (or "International waters").
                 r.geometry.location = road.point
                 r.geometry.location_type = "GEOMETRIC_CENTER"
                 delete r.geometry.bounds   // the road's own extent: later
-                r.gtadb_distance = Math.round(road.distance * 10) / 10
                 out.results.push(r)
             }
 
@@ -831,14 +854,14 @@ inside Leonida; outside: the water body alone (or "International waters").
             // overlapping premises (rare): the smallest first
             for (const pr of this.premiseIndex.at(x, y).sort((a, b) => a.area - b.area)) {
                 const c = {long_name: pr.name, short_name: pr.name, types: TYPES.premise}
-                if (pr.approximate) c.gtadb_approximate = true
-                if (pr.ours) c.gtadb_ours = true
+                if (pr.approximate) c.approximate = true
+                if (pr.ours) c.community = true
                 out.results.push(make(TYPES.premise, [c, ...routeC, ...below(0)], pr.box))
             }
             // water body
             if (water) {
                 const c = {long_name: water.name, short_name: water.name, types: TYPES.natural_feature}
-                if (this.ours.has(water.name)) c.gtadb_ours = true
+                if (this.ours.has(water.name)) c.community = true
                 out.results.push(make(TYPES.natural_feature, [c, ...(p.administrative_area_level_1 ? below(0) : [])],
                                       this.bounds.get("water|" + water.name)))
             } else if (!p.administrative_area_level_1) {
@@ -857,7 +880,7 @@ inside Leonida; outside: the water body alone (or "International waters").
             // the levels above them
             if (landFeature) {
                 const c = {long_name: landFeature, short_name: landFeature, types: TYPES.natural_feature}
-                if (this.ours.has(landFeature)) c.gtadb_ours = true
+                if (this.ours.has(landFeature)) c.community = true
                 const i = chain.findIndex(([f]) => f === "administrative_area_level_2")
                 out.results.push(make(TYPES.natural_feature, [c, ...below(i)],
                                       this.bounds.get(this.key("natural_feature", landFeature, p))))
@@ -887,8 +910,6 @@ inside Leonida; outside: the water body alone (or "International waters").
                 top.address_components.unshift({long_name: plus, short_name: plus, types: TYPES.plus_code})
                 top.formatted_address = this.format(top.address_components)
             }
-            out.gtadb_piece = piece.index
-            out.gtadb_land = onLand
             return out
         }
 
@@ -1429,8 +1450,8 @@ inside Leonida; outside: the water body alone (or "International waters").
     // -> {routes: [{legs: [{steps, distanceMeters, duration, startLocation, endLocation, startTime, endTime,
     //    polyline}], distanceMeters, duration, polyline, viewport, startTime, endTime}]}
     // Steps: distanceMeters, staticDuration, polyline {points: [[x, y], ...]} (not encoded), startLocation,
-    // endLocation, travelMode, startTime, endTime (gtadb), gtadb_streetName, transitDetails (transit; with
-    // gtadb_intermediateStops [{name, location}]).
+    // endLocation, travelMode, startTime, endTime (gtadb), streetName, transitDetails (transit; with
+    // intermediateStops [{name, location}]).
     Geo.prototype.computeRoutes = function (req) {
         if (!this.router) throw new Error("gtageolib: load with {routing: true} to compute routes")
         const R = this.router
@@ -1460,7 +1481,7 @@ inside Leonida; outside: the water body alone (or "International waters").
                               polyline: {points: s.points.map(xy)}, startLocation: xy(s.points[0]),
                               endLocation: xy(s.points[s.points.length - 1]), travelMode: TRAVEL_MODE[s.mode] || s.mode.toUpperCase(),
                               startTime: clock(elapsed), endTime: clock(elapsed + s.seconds)}
-                if (s.name && !s.line) step.gtadb_streetName = s.name
+                if (s.name && !s.line) step.streetName = s.name
                 if (s.line) {
                     const fromName = s.mode === "ferry" ? s.line.terminals[0].name : s.fromCall.station || s.fromCall.name || ""
                     const toName = s.mode === "ferry" ? s.line.terminals[1].name : s.toCall.station || s.toCall.name || ""
@@ -1471,7 +1492,7 @@ inside Leonida; outside: the water body alone (or "International waters").
                         transitLine: {name: s.name, vehicle: {type: VEHICLE[s.mode]}},
                     }
                     // the stops in between (Google lists none)
-                    if (s.calls) step.transitDetails.gtadb_intermediateStops = s.calls.slice(0, -1)
+                    if (s.calls) step.transitDetails.intermediateStops = s.calls.slice(0, -1)
                 }
                 elapsed += s.seconds
                 steps.push(step)
@@ -1483,9 +1504,9 @@ inside Leonida; outside: the water body alone (or "International waters").
         }
         const all = legs.flatMap(l => l.polyline.points)
         const xs = all.map(p => p[0]), ys = all.map(p => p[1])
-        return {status: "OK", routes: [{legs, distanceMeters: legs.reduce((a, l) => a + l.distanceMeters, 0), duration: duration(elapsed * k),
+        return {routes: [{legs, distanceMeters: legs.reduce((a, l) => a + l.distanceMeters, 0), duration: duration(elapsed * k),
                  polyline: {points: all}, viewport: {low: [Math.min(...xs), Math.min(...ys)], high: [Math.max(...xs), Math.max(...ys)]},
-                 startTime: clock(0), endTime: clock(elapsed), gtadb_timeType: game ? "game" : "real"}]}
+                 startTime: clock(0), endTime: clock(elapsed), timeType: game ? "game" : "real"}], status: "OK"}
     }
 
     return {VERSION, load, Geo, encodePlusCode, decodePlusCode, inside, longStreetName, normalize}

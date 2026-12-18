@@ -73,6 +73,17 @@ def js_round(x, digits=0):
     return int(value) if digits == 0 else value
 
 
+def place_component(c):
+    """An address component as Places (New) writes it: {longText, shortText, types} (Geocoding: long_name, short_name)."""
+    rest = {k: v for k, v in c.items() if k not in ("long_name", "short_name")}
+    return {"longText": c["long_name"], "shortText": c["short_name"], **rest}
+
+
+def mm(point):
+    """Coordinates to the millimeter (the landmark file has full doubles); rounds as JS does."""
+    return [js_round(c, 3) for c in point]
+
+
 def normalize(value):
     text = unicodedata.normalize("NFKD", str(value))
     return "".join(c for c in text if not unicodedata.combining(c)).lower()
@@ -404,7 +415,7 @@ class Geo:
         out = {
             "id": id, "displayName": {"text": p["name"]},
             "formattedAddress": own["formatted_address"] if own else "",
-            "addressComponents": own["address_components"] if own else [],
+            "addressComponents": [place_component(c) for c in own["address_components"]] if own else [],
             "location": p["point"], "viewport": box([x - d, y - d, x + d, y + d]),
             "plusCode": {"globalCode": encode_plus_code(x, y)},
             "types": ([p["category"]] if p["category"] else []) + ["point_of_interest", "establishment"],
@@ -419,7 +430,7 @@ class Geo:
                                   "heightPx": lm["ig_photo_size"][1], "authorAttributions": attribution})
         if lm and (lm["rl_address"] or lm["rl_coordinates"] or lm["rl_photo_size"]):
             rl = lm["rl_coordinates"]
-            out["gtadb_realLife"] = {
+            out["realLife"] = {
                 "formattedAddress": lm["rl_address"] or None,
                 "location": {"latitude": rl[0], "longitude": rl[1]} if rl else None,
                 "photos": [{"name": f"places/{id}/photos/rl", "widthPx": lm["rl_photo_size"][0],
@@ -545,6 +556,28 @@ class Geo:
         ranked.sort(key=lambda r: r[:4])
         return [{k: v for k, v in r[4].items() if not k.startswith("_")} for r in ranked[:limit]]
 
+    def autocomplete(self, input, limit=10):
+        """Google's Autocomplete (New): the search hits as suggestions, each a placePrediction with placeId,
+        text, structuredFormat and types, plus the Place fields location and viewport (and for places
+        iconMaskBaseUri, iconBackgroundColor). Details of a place: place(placeId)."""
+        suggestions = []
+        for h in self.search(input, limit):
+            p = self.point_by_id.get(h["id"])
+            if p:
+                types = ([p["category"]] if p["category"] else []) + TYPES["point_of_interest"]
+            else:
+                types = TYPES.get(h["type"], [h["type"]])
+            prediction = {"placeId": h["id"], "text": {"text": ", ".join(v for v in (h["name"], h["detail"]) if v)},
+                          "structuredFormat": {"mainText": {"text": h["name"]}}, "types": types,
+                          "location": h["point"], "viewport": box(h["bounds"])}
+            if h["detail"]:
+                prediction["structuredFormat"]["secondaryText"] = {"text": h["detail"]}
+            if h.get("iconMaskBaseUri"):
+                prediction["iconMaskBaseUri"] = h["iconMaskBaseUri"]
+                prediction["iconBackgroundColor"] = h["iconBackgroundColor"]
+            suggestions.append({"placePrediction": prediction})
+        return {"suggestions": suggestions}
+
     def geocode_address(self, address, limit=10):
         """Forward geocoding: the search hits as results (address components from the reverse lookup at
         the hit's point; bounds are the hit's own)."""
@@ -564,7 +597,7 @@ class Geo:
                 r["address_components"] = [c for c in r["address_components"] if c["types"][0] != "plus_code"]
                 r["formatted_address"] = self.format(r["address_components"])
             if h.get("rl_address"):
-                r["gtadb_rl_address"] = h["rl_address"]
+                r["irl_address"] = h["rl_address"]
             r["geometry"]["location"] = h["point"]
             r["geometry"]["bounds"] = r["geometry"]["viewport"] = box(h["bounds"])
             r["place_id"] = h["id"]
@@ -627,7 +660,7 @@ class Geo:
             for id, v in items.items():
                 tags = [tag_names[t] if isinstance(t, int) and tag_names else t for t in (v[6] if len(v) > 6 else None) or []]
                 self.landmarks[id] = {
-                    "id": id, "ig_address": v[0] or "", "ig_coordinates": v[1], "ig_photo_size": v[2],
+                    "id": id, "ig_address": v[0] or "", "ig_coordinates": mm(v[1]) if v[1] else None, "ig_photo_size": v[2],
                     "rl_address": v[3] or "", "rl_coordinates": v[4], "rl_photo_size": v[5], "tags": tags,
                     "ig_photo": PHOTOS.format(id, "ig") if v[2] else None,
                     "rl_photo": PHOTOS.format(id, "rl") if v[5] else None,
@@ -639,7 +672,7 @@ class Geo:
                 street = next((part for part in parts[1:] if part and all(
                     q in self.road_names or STREET.search(q) for q in part.split(" & "))), None)
                 category, icon, enterable = self.resolve_category([str(t).lower().replace("'", "") for t in tags])
-                points.append({"id": id, "kind": "landmark", "name": name, "point": v[1], "street": street,
+                points.append({"id": id, "kind": "landmark", "name": name, "point": mm(v[1]), "street": street,
                                "address": v[0], "rl_address": v[3] or "",
                                "category": category, "icon": icon, "enterable": enterable})
         if places:
@@ -765,7 +798,7 @@ class Geo:
             return {**STATE, "types": TYPES["administrative_area_level_1"]}
         c = {"long_name": value, "short_name": value, "types": TYPES[field]}
         if value in self.ours and field != "postal_code":
-            c["gtadb_ours"] = True
+            c["community"] = True
         return c
 
     @staticmethod
@@ -851,20 +884,19 @@ class Geo:
             r = make(TYPES["route"], [*route, *below(0)], [x - 1, y - 1, x + 1, y + 1])
             r["geometry"]["location"], r["geometry"]["location_type"] = road["point"], "GEOMETRIC_CENTER"
             del r["geometry"]["bounds"]
-            r["gtadb_distance"] = js_round(road["distance"], 1)
             out["results"].append(r)
         # premises, the smallest first
         for pr in sorted(self.premise_index.at(x, y), key=lambda pr: pr["area"]):
             c = {"long_name": pr["name"], "short_name": pr["name"], "types": TYPES["premise"]}
             if pr["approximate"]:
-                c["gtadb_approximate"] = True
+                c["approximate"] = True
             if pr["ours"]:
-                c["gtadb_ours"] = True
+                c["community"] = True
             out["results"].append(make(TYPES["premise"], [c, *route, *below(0)], pr["box"]))
         if water:
             c = {"long_name": water["name"], "short_name": water["name"], "types": TYPES["natural_feature"]}
             if water["name"] in self.ours:
-                c["gtadb_ours"] = True
+                c["community"] = True
             out["results"].append(make(TYPES["natural_feature"], [c, *(below(0) if in_leonida else [])],
                                        self.bounds["water|" + water["name"]]))
         elif not in_leonida:                   # open water outside Leonida
@@ -879,7 +911,7 @@ class Geo:
         if land_feature:
             c = {"long_name": land_feature, "short_name": land_feature, "types": TYPES["natural_feature"]}
             if land_feature in self.ours:
-                c["gtadb_ours"] = True
+                c["community"] = True
             i = next(i for i, (f, _) in enumerate(chain) if f == "administrative_area_level_2")
             out["results"].append(make(TYPES["natural_feature"], [c, *below(i)],
                                        self.bounds[self.key("natural_feature", land_feature, p)]))
@@ -906,8 +938,6 @@ class Geo:
         if plus and top and top["types"][0] != "point_of_interest":
             top["address_components"].insert(0, {"long_name": plus, "short_name": plus, "types": TYPES["plus_code"]})
             top["formatted_address"] = self.format(top["address_components"])
-        out["gtadb_piece"] = piece["index"]
-        out["gtadb_land"] = self.is_land(x, y)
         return out
 
     def get_address(self, x, y):
@@ -959,7 +989,7 @@ class Geo:
                         "endLocation": xy(s["points"][-1]), "travelMode": TRAVEL_MODE.get(s["mode"], s["mode"].upper()),
                         "startTime": clock(elapsed), "endTime": clock(elapsed + s["seconds"])}
                 if s.get("name") and not s.get("line"):
-                    step["gtadb_streetName"] = s["name"]
+                    step["streetName"] = s["name"]
                 if s.get("line"):
                     ferry = s["mode"] == "ferry"
                     origin = s["line"]["terminals"][0]["name"] if ferry else s["from_call"].get("station") or s["from_call"].get("name") or ""
@@ -972,7 +1002,7 @@ class Geo:
                         "transitLine": {"name": s["name"], "vehicle": {"type": VEHICLE[s["mode"]]}},
                     }
                     if "calls" in s:                   # the stops in between (Google lists none)
-                        step["transitDetails"]["gtadb_intermediateStops"] = s["calls"][:-1]
+                        step["transitDetails"]["intermediateStops"] = s["calls"][:-1]
                 elapsed += s["seconds"]
                 steps.append(step)
             points = [p for j, s in enumerate(steps) for p in (s["polyline"]["points"][1:] if j else s["polyline"]["points"])]
@@ -981,10 +1011,10 @@ class Geo:
                          "startTime": clock(start), "endTime": clock(elapsed), "polyline": {"points": points}})
         everything = [p for leg in legs for p in leg["polyline"]["points"]]
         xs, ys = [p[0] for p in everything], [p[1] for p in everything]
-        return {"status": "OK", "routes": [{
+        return {"routes": [{
             "legs": legs, "distanceMeters": sum(leg["distanceMeters"] for leg in legs), "duration": duration(elapsed * k),
             "polyline": {"points": everything}, "viewport": {"low": [min(xs), min(ys)], "high": [max(xs), max(ys)]},
-            "startTime": clock(0), "endTime": clock(elapsed), "gtadb_timeType": "game" if game else "real"}]}
+            "startTime": clock(0), "endTime": clock(elapsed), "timeType": "game" if game else "real"}], "status": "OK"}
 
 
 # ------------------------------------------------------------------------------ static maps
