@@ -85,6 +85,7 @@ def mm(point):
 
 
 def normalize(value):
+    """Text as search compares it: lowercase, accents removed."""
     text = unicodedata.normalize("NFKD", str(value))
     return "".join(c for c in text if not unicodedata.combining(c)).lower()
 
@@ -117,8 +118,8 @@ STREET = re.compile(r"^(I|US|SR|CR)[- ]\w+$|\b(St|Rd|Dr|Ave|Ln|Ct|Cir|Blvd|Hwy|P
 
 
 def long_street_name(name):
-    """The game's names are the short form (as on the signs); expand route prefixes, directions and
-    street types ("SW 4th St" -> "Southwest 4th Street", "I-97" -> "Interstate 97")."""
+    """The long form of a street name as the game writes it (the short form, as on the signs):
+    "SW 4th St" -> "Southwest 4th Street", "I-97" -> "Interstate 97"."""
     if " & " in name:
         return " & ".join(long_street_name(part) for part in name.split(" & "))
     m = re.fullmatch(r"(I|US|SR|CR)[- ](\w+)", name)
@@ -135,8 +136,9 @@ def long_street_name(name):
 # ------------------------------------------------------------------------------ plus codes
 
 def encode_plus_code(x, y):
-    """26 x 26 cells of 1000 m (letters west to east, numbers south to north), twice subdivided 26 x 26;
-    "+" after the first pair. None outside x, y in [-13000, 13000)."""
+    """The plus code of a point, e.g. (-1088.575, 239.858) -> "L14+X7S7".
+    26 x 26 cells of 1000 m (letters A-Z west to east, numbers 1-26 south to north), each divided twice
+    more in the same way; "+" after the first pair. None outside x, y in [-13000, 13000)."""
     if not (math.isfinite(x) and math.isfinite(y)) or not (-13000 <= x < 13000 and -13000 <= y < 13000):
         return None
     cf, rf = (x + 13000) / 26000, (y + 13000) / 26000
@@ -150,7 +152,8 @@ def encode_plus_code(x, y):
 
 
 def decode_plus_code(code):
-    """code (1 to 3 pairs) -> {center, size, bounds} or None."""
+    """The cell of a plus code (1 to 3 pairs): {center: [x, y], size (meters), bounds:
+    {northeast, southwest}}, or None if it is not one."""
     text = str(code).upper().replace("+", "", 1)
     pairs = re.findall(r"[A-Z]\d{1,2}", text)
     if not pairs or "".join(pairs) != text or len(pairs) > 3:
@@ -181,7 +184,7 @@ def box_of(rings):
 
 
 def inside(rings, x, y):
-    """Even-odd over all rings: holes and multipolygons in one test."""
+    """True if (x, y) is inside the rings ([[x, y], ...] each), even-odd: holes and several parts at once."""
     hit = False
     for ring in rings:
         j = len(ring) - 1
@@ -266,9 +269,13 @@ class Index:
 
 def load(base, land=False, roads=True, places=True, landmarks=None, elevation=False, routing=False,
          icons=None, landmark_distance=25, road_distance=25):
-    """Load the data folder. land: the 1 m land mask (exact water names); landmarks: path of another
-    landmarks file (False: none); elevation: the 10 m grid; routing: also schedules and the terrain
-    grid; icons: the base URL of the place icons (default: ../images/places/ next to the data)."""
+    """Load the data folder and return a Geo.
+    base: path of the data folder. land: also load the 1 m land mask (33 MB; exact water outlines).
+    roads, places: load the road network and the places (ATMs, bus stops, charging stations).
+    landmarks: path of another landmarks file (False: none; default: the copy in the data folder).
+    elevation: load the 10 m elevation grid. routing: everything compute_routes needs.
+    icons: base URL of the place icons (default: ../images/places/ next to the data).
+    landmark_distance, road_distance: meters within which a point snaps to a place or a road (25)."""
     def read(name, binary=False):
         path = os.path.join(base, name)
         if binary:
@@ -381,7 +388,8 @@ class Geo:
         return "#" + category in tags
 
     def get_categories(self, query=""):
-        """Category suggestions: one per keyword starting with the query, alphabetical, with icon and count."""
+        """The category keywords that start with the query (all for ""), alphabetical:
+        [{keyword, categories, icon, iconMaskBaseUri, count}]."""
         phrase = re.sub(r"\s+", " ", normalize(query or "").strip())
         by_keyword = {}
         for r in self.category_rows:
@@ -395,6 +403,8 @@ class Geo:
                 for k in out]
 
     def places_in_category(self, keyword_or_category):
+        """All places of a category keyword (or of one category): [{id, name, point, category,
+        icon, enterable, ...}]."""
         cats = {r["category"] for r in self.category_rows
                 if keyword_or_category in (r["keyword"], r["category"])}
         return [p for bucket in self.points.values() for p in bucket if p["category"] in cats]
@@ -404,7 +414,9 @@ class Geo:
         return "#C0C0FF" if p["enterable"] else "#FFC0C0"
 
     def place(self, id):
-        """Place Details (Google's Places API, New)."""
+        """Place Details (Google's Places API, New) of a place id ("L172", "G3935515280"): {id,
+        displayName, formattedAddress, addressComponents, location, viewport, plusCode, types,
+        primaryType, iconMaskBaseUri, iconBackgroundColor, photos, realLife}, or None."""
         p = self.point_by_id.get(id)
         if not p:
             return None
@@ -441,11 +453,12 @@ class Geo:
 
     @staticmethod
     def photo_url(name):
-        """Place Photos: "places/L172/photos/ig" -> the image URL."""
+        """The image URL of a photo name ("places/L172/photos/ig", or .../rl), or None."""
         m = re.fullmatch(r"places/(L\d+)/photos/(ig|rl)", name)
         return PHOTOS.format(m[1], m[2]) if m else None
 
     def landmark(self, id):
+        """The full landmark record of an id (addresses, coordinates, photo sizes, tags), or None."""
         return self.landmarks.get(id)
 
     # -------------------------------------------------------------------------- search
@@ -528,8 +541,8 @@ class Geo:
         self.search_index = items
 
     def search(self, query, limit=10):
-        """Autocomplete, as Leonida's search: every word somewhere in the name, address, tags or id; exact
-        name, name start, word start, in the name, then the same for the whole record; "?" names last."""
+        """The same hits as autocomplete, as plain dicts: [{type, id, name, detail, point, bounds, ...}].
+        Every word of the query appears in the name, address, tags or id; best matches first."""
         query = str(query)
         code = decode_plus_code(query.strip())
         if code and "+" in query:
@@ -557,9 +570,9 @@ class Geo:
         return [{k: v for k, v in r[4].items() if not k.startswith("_")} for r in ranked[:limit]]
 
     def autocomplete(self, input, limit=10):
-        """Google's Autocomplete (New): the search hits as suggestions, each a placePrediction with placeId,
-        text, structuredFormat and types, plus the Place fields location and viewport (and for places
-        iconMaskBaseUri, iconBackgroundColor). Details of a place: place(placeId)."""
+        """Autocomplete (Google's Places API, New): {suggestions: [{placePrediction: {placeId,
+        text, structuredFormat, types, location, viewport, ...}}]}, at most limit. Finds places, roads,
+        areas, water and postal codes; a plus code decodes to its cell."""
         suggestions = []
         for h in self.search(input, limit):
             p = self.point_by_id.get(h["id"])
@@ -579,8 +592,7 @@ class Geo:
         return {"suggestions": suggestions}
 
     def geocode_address(self, address, limit=10):
-        """Forward geocoding: the search hits as results (address components from the reverse lookup at
-        the hit's point; bounds are the hit's own)."""
+        """Forward geocoding: geocode(address=..., limit=...)."""
         results = []
         for h in self.search(address, limit):
             rev = self.reverse_geocode(*h["point"])["results"]
@@ -629,7 +641,8 @@ class Geo:
                         self.roads.setdefault((gx, gy), []).append(seg)
 
     def nearest_road(self, x, y, distance=None):
-        """The nearest named road within the distance: {short_name, long_name, distance, point} or None."""
+        """The nearest named road within distance meters (default 25): {short_name, long_name,
+        distance, point}, or None."""
         d = self.road_distance if distance is None else distance
         best, best2, seen = None, d * d, set()
         for gx in cell_range(x - d, x + d):
@@ -704,7 +717,7 @@ class Geo:
             self.points.setdefault((math.floor(p["point"][0] / GRID), math.floor(p["point"][1] / GRID)), []).append(p)
 
     def nearest_point(self, x, y, distance=None):
-        """The closest landmark or place within the distance, or None."""
+        """The closest landmark or place within distance meters (default 25), or None."""
         d = self.landmark_distance if distance is None else distance
         best, best2 = None, d * d
         for gx in cell_range(x - d, x + d):
@@ -722,7 +735,7 @@ class Geo:
         return f"{field}|{county}|{value}"
 
     def is_land(self, x, y):
-        """True / False from the land mask, None without it."""
+        """True or False from the land mask, None without it (load with land=True)."""
         L = self.land
         if not L:
             return None
@@ -733,12 +746,13 @@ class Geo:
         return L["bits"][i >> 3] >> (i & 7) & 1 == 1
 
     def pieces_with(self, field, value):
+        """All pieces of an area, e.g. ("natural_feature", "Big Pine"): [{index, props, rings, box}]."""
         return [p for p in self.pieces if p["props"][field] == value]
 
     # -------------------------------------------------------------------------- elevation
 
     def elevation_at(self, x, y):
-        """Meters, bilinear on the 10 m grid; None outside it, where it has no data, or without the grid."""
+        """The ground elevation at a point in meters (bilinear on the 10 m grid), or None."""
         E = self.elevation_grid
         if not E:
             return None
@@ -756,7 +770,8 @@ class Geo:
         return js_round(z * E["scale"], 2)
 
     def get_elevation(self, locations=None, path=None, samples=2):
-        """Google's Elevation API: locations, or samples along a path."""
+        """Elevation (Google's Elevation API) at locations [(x, y), ...], or at samples points along
+        a path: {results: [{elevation, location, resolution}], status}. Needs elevation or routing."""
         points = [list(p) for p in locations or []]
         if path:
             n = max(2, samples or 2)
@@ -785,7 +800,7 @@ class Geo:
         return hits[0] if hits else None
 
     def water_body(self, x, y):
-        """The water body whose outline holds the point, if the land mask says water there."""
+        """The water body at a point, or None."""
         if self.is_land(x, y) is True:
             return None
         hits = self.water_index.at(x, y)
@@ -803,8 +818,7 @@ class Geo:
 
     @staticmethod
     def format(components):
-        """"[plus code], <place>, <premise>, <street>, <neighborhood>, <district>, <locality or territory>,
-        LE <postal code>, USA"; county, colloquial area and natural features on land only in their own result."""
+        """The formatted address of a list of address components."""
         def get(t):
             return next((c for c in components if c["types"][0] == t), None)
         first = 1 if components[0]["types"][0] == "plus_code" else 0
@@ -834,12 +848,15 @@ class Geo:
         return ", ".join(parts)
 
     def geocode(self, location=None, address=None, limit=10):
-        """Reverse (location=(x, y)) or forward (address="...") geocoding."""
+        """Geocoding (Google's Geocoding API). location=(x, y): reverse, the address of a point,
+        {plus_code, results, status}, most specific result first. address="...": forward, the places,
+        roads and areas that match, {results, status}, at most limit."""
         if address is not None:
             return self.geocode_address(address, limit)
         return self.reverse_geocode(*location)
 
     def reverse_geocode(self, x, y):
+        """Reverse geocoding: geocode(location=(x, y))."""
         plus = encode_plus_code(x, y)
         out = {"plus_code": {"global_code": plus}, "results": [], "status": "OK"}
         piece = self.piece(x, y)
@@ -941,21 +958,26 @@ class Geo:
         return out
 
     def get_address(self, x, y):
+        """The formatted address of a point (its most specific result), or None."""
         results = self.reverse_geocode(x, y)["results"]
         return results[0]["formatted_address"] if results else None
 
     # -------------------------------------------------------------------------- static maps
 
     def static_map(self, center, zoom, size=(640, 640), maptype="roadmap", markers=()):
+        """A map image (Pillow) of size (w, h) around center (x, y) at zoom 0-6 (32 m per pixel at
+        0, halving each level), maptype "roadmap" or "satellite". markers: [{"points": [(x, y), ...],
+        "icon": category, "color": "#rrggbb"}, or {"place": id}]."""
         return static_map(self, center, zoom, size, maptype, markers)
 
     # -------------------------------------------------------------------------- routes
 
     def compute_routes(self, request):
-        """Google's Routes API (computeRoutes). request: origin, destination, intermediates,
-        travelMode (DRIVE | WALK | TRANSIT), transitPreferences.allowedTravelModes (BUS, RAIL, SUBWAY,
-        TRAIN, FERRY), routeModifiers.avoidFerries, departureTime (ms or ISO; default now), timeType
-        (real | game). Waiting shows as a gap between steps (startTime / endTime)."""
+        """Routes (Google's Routes API, computeRoutes). request: {origin: [x, y], destination,
+        intermediates, travelMode (DRIVE, WALK, TRANSIT), transitPreferences: {allowedTravelModes: [BUS,
+        RAIL, SUBWAY, TRAIN, FERRY]}, routeModifiers: {avoidFerries}, departureTime (ms or ISO 8601;
+        default now), timeType (real, game)}. Returns {routes: [{legs: [{steps, ...}], distanceMeters,
+        duration, polyline, viewport, startTime, endTime, timeType}], status}. Needs routing."""
         if not self.router:
             raise RuntimeError("gtageolib: load with routing=True to compute routes")
         R = self.router
