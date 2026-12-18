@@ -1,0 +1,229 @@
+{
+  "elevation_10m": {
+    "file": "elevation_10m.bin",
+    "dtype": "int16le",
+    "scale": 0.1,
+    "units": "m",
+    "nodata": -32768,
+    "spacing": 10,
+    "size": [
+      1485,
+      1997
+    ],
+    "origin": [
+      -10750,
+      10750
+    ],
+    "extent": [
+      -10750,
+      -9210,
+      4090,
+      10750
+    ],
+    "registration": "node",
+    "interpolation": "bilinear",
+    "rows": "north to south",
+    "generator": "make/make_elevation.py",
+    "inputs": [
+      "L9/elevation/elevation-10m.bin",
+      "L9/elevation/elevation-10m.json"
+    ],
+    "generated": "2026-12-12"
+  },
+  "land_1m": {
+    "file": "land_1m.bin",
+    "dtype": "bit",
+    "bitorder": "little",
+    "values": {
+      "0": "water",
+      "1": "land"
+    },
+    "outside": "water",
+    "spacing": 1,
+    "size": [
+      13825,
+      18945
+    ],
+    "origin": [
+      -10240,
+      10240
+    ],
+    "extent": [
+      -10240,
+      -8704,
+      3584,
+      10240
+    ],
+    "registration": "node",
+    "interpolation": "nearest",
+    "rows": "north to south",
+    "index": "bit i = row * width + col; value = bytes[i >> 3] >> (i & 7) & 1",
+    "generator": "make/make_land.py",
+    "inputs": [
+      "Codex/L9/navmeshes/flags/flag 1.png",
+      "L9/tools/raster/water_land.c"
+    ],
+    "generated": "2026-12-12"
+  },
+  "geocoding": {
+    "file": "geocoding.json",
+    "format": "topology JSON: fields, strings, nodes, pieces, water (see make/make_geocoding.py)",
+    "crs": "game meters, x east, y north (not longitude/latitude)",
+    "frame": [
+      -15360,
+      -18944,
+      14848,
+      16960
+    ],
+    "fields": [
+      "country",
+      "administrative_area_level_1",
+      "administrative_area_level_2",
+      "colloquial_area",
+      "locality",
+      "administrative_area_level_3",
+      "sublocality_level_1",
+      "neighborhood",
+      "postal_code",
+      "natural_feature"
+    ],
+    "description": "pieces: partition of the frame, every piece with all fields, so one point-in-polygon test gives the whole place hierarchy; water: water bodies, rough outlines, naming water where data/land/land_1m.bin says water",
+    "generator": "make/make_geocoding.py",
+    "inputs": [
+      "regions/segments/layer_2_regions.json",
+      "regions/segments/layer_3_municipalities_and_unincorporated_territories.json",
+      "regions/segments/layer_6_postal_codes.json",
+      "regions/segments/layer_8_water.json",
+      "regions/segments/layer_9_combined.json",
+      "regions/region_shapes.json"
+    ],
+    "generated": "2026-12-17"
+  },
+  "routes": {
+    "file": "routes.json",
+    "format": "JSON: classes, names, node_flags, roads {nodes, ways} (see make/make_routes.py); pruned (make/prune_routes.py: transit and ramp nodes kept, Douglas-Peucker 1.0 m)",
+    "crs": "game meters, x east, y north, z up",
+    "road_way": [
+      "nodes",
+      "class",
+      "name",
+      "speed_mph",
+      "lanes_forward",
+      "lanes_backward",
+      "lane_width_m"
+    ],
+    "generator": "make/make_routes.py, make/prune_routes.py",
+    "inputs": [
+      "Codex/L9/levels/navigation/roads.sqlite",
+      "Codex/L9/levels/navigation/pedestrians.sqlite",
+      "L9/paths/flags.md",
+      "L9/paths/street_names.csv"
+    ],
+    "generated": "2026-12-17"
+  },
+  "places": {
+    "file": "places.json",
+    "format": "JSON: groups, types, strings, places [x, y, z, group, type, name, description] (see make/make_places.py)",
+    "crs": "game meters, x east, y north, z up",
+    "media": "media/places/<type or group>.png, media/places/icons.json",
+    "generator": "make/make_places.py",
+    "inputs": [
+      "story000.rpf world blips (via Codex markers/render_world_blips.py)",
+      "Codex/L9/markers/shop_types.json",
+      "Codex/L9/markers/waink_locations.json",
+      "Codex/L9/markers/rentals/rental_businesses.json",
+      "Codex/L9/levels/inventory.sqlite",
+      "Codex/L9/transit/transit_access.json"
+    ],
+    "generated": "2026-12-13"
+  },
+  "landmarks": {
+    "file": "landmarks.json",
+    "format": "JSON: fields, tags, landmarks {id: [ig_address, ig_coordinates, ig_photo_size, rl_address, rl_coordinates, rl_photo_size, tag indices]} (see make/make_landmarks.py)",
+    "crs": "ig_coordinates: game meters, x east, y north; rl_coordinates: WGS 84 latitude, longitude",
+    "photos": "https://gtadb.org/map/photos/6/<id>,ig.jpg and ,rl.jpg, where the photo size is set",
+    "license": "CC-BY 4.0, gtadb.org",
+    "generator": "make/make_landmarks.py",
+    "inputs": [
+      "gtadb.org/map/data/6/landmarks.json"
+    ],
+    "generated": "2026-12-13"
+  },
+  "premises": {
+    "file": "premises.json",
+    "format": "JSON: nodes, premises (name, sources, polygons, approximate; see make/make_premises.py)",
+    "crs": "game meters, x east, y north (not longitude/latitude)",
+    "description": "named properties (Google: premise): malls, plazas, prisons, raceways, ...; they do not tile the map",
+    "generator": "make/make_premises.py",
+    "inputs": [
+      "regions/segments/layer_7_properties.json",
+      "SixNG_work/out/gameshapes/locations.jsonl"
+    ],
+    "generated": "2026-12-17"
+  },
+  "categories": {
+    "file": "categories.json",
+    "format": "JSON list in mapping order: keyword, category, icon (images/places/<icon>.png), search (false: not offered)",
+    "icons": "../images/places/<icon>.png (64 x 64 RGBA; generic.png for places without a mapped category)",
+    "generator": "make/make_icons.py",
+    "inputs": [
+      "projects/markers/leonida_categories.json",
+      "projects/markers/icons/"
+    ],
+    "generated": "2026-12-17"
+  },
+  "terrain_10m": {
+    "file": "terrain_10m.bin",
+    "dtype": "uint8",
+    "values": {
+      "0": "water",
+      "1": "land",
+      "2": "building"
+    },
+    "spacing": 10,
+    "size": [
+      1500,
+      2000
+    ],
+    "origin": [
+      -11000,
+      11000
+    ],
+    "registration": "cell (cell (0, 0) covers x -11000..-10990, y 10990..11000)",
+    "rows": "north to south",
+    "generator": "make/make_terrain_grid.py",
+    "inputs": [
+      "data/land_1m.bin",
+      "make/_build/buildings.json"
+    ],
+    "generated": "2026-12-17"
+  },
+  "schedules": {
+    "file": "schedules.json",
+    "format": "JSON: service, lines [{mode, name, metro, overland, calls}], ferries (see make/make_schedules.py)",
+    "crs": "game meters, x east, y north",
+    "generator": "make/make_schedules.py",
+    "inputs": [
+      "gtadb.org/leonida/data/transit.json",
+      "gtadb.org/leonida/data/roads.json"
+    ],
+    "generated": "2026-12-17"
+  },
+  "staticmaps": {
+    "files": {
+      "roadmap": "../images/staticmaps/roadmap/<cell>.jpg",
+      "satellite": "../images/staticmaps/satellite/<cell>.jpg"
+    },
+    "cell": 512,
+    "tile_size": 1024,
+    "scale": 2,
+    "units": "px per meter",
+    "names": "n|s + 2 digits (row, from 1, north of y = 0: n01 = 0..512) + e|w + 2 digits (column)",
+    "generator": "make/make_staticmaps.py",
+    "inputs": [
+      "media/maps/day/<cell>.png",
+      "projects/satellite/tiles/<CELL> 4.png"
+    ],
+    "generated": "2026-12-18"
+  }
+}

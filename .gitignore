@@ -1,0 +1,8 @@
+_old/
+__pycache__/
+.DS_Store
+fonts/
+make/
+media/
+test/
+untracked/
