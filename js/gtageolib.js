@@ -616,6 +616,7 @@ inside Leonida; outside: the water body alone (or "International waters").
         // landmarks (gtadb.org) and named places (pause-map markers): points with a name
         loadPoints(landmarks, places) {
             const points = []
+            const premisesByName = new Map(this.premises.map(p => [normalize(p.name), p]))
             this.landmarks = new Map()
             if (landmarks) {
                 const items = landmarks.landmarks || landmarks   // the copy, or the live file {id: [...]}
@@ -634,9 +635,10 @@ inside Leonida; outside: the water body alone (or "International waters").
                     // the street in the landmark's address (a road-graph name or "... St", "A & B"), if any
                     const street = parts.slice(1).find(s => s && s.split(" & ").every(
                         q => this.roadNames.has(q) || STREET.test(q))) || null
+                    const premise = parts.slice(1).map(s => premisesByName.get(normalize(s))).find(Boolean) || null
                     const tags = this.landmarks.get(id).tags.map(s => String(s).toLowerCase().replace(/'/g, ""))
                     const cat = this.resolveCategory(tags)
-                    points.push({id, kind: "landmark", name, point: mm(v[1]), street, address: v[0], rl_address: v[3] || "",
+                    points.push({id, kind: "landmark", name, point: mm(v[1]), street, premise, address: v[0], rl_address: v[3] || "",
                                  category: cat.category, icon: cat.icon, enterable: cat.enterable})
                 }
             }
@@ -833,8 +835,13 @@ inside Leonida; outside: the water body alone (or "International waters").
                                     types: road.short_name.includes(" & ") ? TYPES.intersection : TYPES.route}] : []
             if (poi) {
                 const c = {long_name: poi.name, short_name: poi.name, types: TYPES.point_of_interest}
+                // Keep a known premise explicitly named in the landmark address, even when
+                // its approximate outline does not contain the landmark's coordinates.
+                const pr = poi.premise
+                const premiseC = pr ? [{long_name: pr.name, short_name: pr.name, types: TYPES.premise,
+                    ...(pr.approximate ? {approximate: true} : {}), ...(pr.ours ? {community: true} : {})}] : []
                 const d = this.options.landmarkDistance
-                const r = make(TYPES.point_of_interest, [c, ...routeC, ...below(0)],
+                const r = make(TYPES.point_of_interest, [c, ...premiseC, ...routeC, ...below(0)],
                                [poi.point[0] - d, poi.point[1] - d, poi.point[0] + d, poi.point[1] + d],
                                {place_id: poi.id})
                 r.geometry.location = poi.point

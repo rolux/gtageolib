@@ -666,6 +666,7 @@ class Geo:
     def load_points(self, landmarks, places):
         """Landmarks (gtadb.org) and, from the game, ATMs, chargers and bus stops."""
         points = []
+        premises_by_name = {normalize(p["name"]): p for p in self.premises}
         self.landmarks = {}
         if landmarks:
             items = landmarks.get("landmarks", landmarks)     # the copy, or the live file {id: [...]}
@@ -684,8 +685,10 @@ class Geo:
                     continue
                 street = next((part for part in parts[1:] if part and all(
                     q in self.road_names or STREET.search(q) for q in part.split(" & "))), None)
+                premise = next((premises_by_name[normalize(part)] for part in parts[1:]
+                                if normalize(part) in premises_by_name), None)
                 category, icon, enterable = self.resolve_category([str(t).lower().replace("'", "") for t in tags])
-                points.append({"id": id, "kind": "landmark", "name": name, "point": mm(v[1]), "street": street,
+                points.append({"id": id, "kind": "landmark", "name": name, "point": mm(v[1]), "street": street, "premise": premise,
                                "address": v[0], "rl_address": v[3] or "",
                                "category": category, "icon": icon, "enterable": enterable})
         if places:
@@ -893,7 +896,17 @@ class Geo:
             d = self.landmark_distance
             px, py = poi["point"]
             c = {"long_name": poi["name"], "short_name": poi["name"], "types": TYPES["point_of_interest"]}
-            r = make(TYPES["point_of_interest"], [c, *route, *below(0)], [px - d, py - d, px + d, py + d], place_id=poi["id"])
+            # An explicitly named known premise survives approximate polygon boundaries.
+            premise = []
+            pr = poi.get("premise")
+            if pr:
+                component = {"long_name": pr["name"], "short_name": pr["name"], "types": TYPES["premise"]}
+                if pr["approximate"]:
+                    component["approximate"] = True
+                if pr["ours"]:
+                    component["community"] = True
+                premise.append(component)
+            r = make(TYPES["point_of_interest"], [c, *premise, *route, *below(0)], [px - d, py - d, px + d, py + d], place_id=poi["id"])
             r["geometry"]["location"], r["geometry"]["location_type"] = poi["point"], "ROOFTOP"
             del r["geometry"]["bounds"]
             out["results"].append(r)
