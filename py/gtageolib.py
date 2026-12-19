@@ -1132,8 +1132,9 @@ def static_map(geo, center, zoom, size=(640, 640), maptype="roadmap", markers=()
             left, right = px(i * STATIC_CELL), px((i + 1) * STATIC_CELL)
             top, bottom = py((j + 1) * STATIC_CELL), py(j * STATIC_CELL)
             tile = static_tile(geo.images, maptype, cell_name(i, j), right - left, bottom - top)
-            if tile:
-                image.paste(tile, (left, top))
+            if tile is not None:
+                with tile:
+                    image.paste(tile, (left, top))
     draw = ImageDraw.Draw(image)
     for marker in markers:
         if marker.get("place"):
@@ -1152,27 +1153,21 @@ def static_map(geo, center, zoom, size=(640, 640), maptype="roadmap", markers=()
     return image
 
 
-_tiles = {}
-
-
 def static_tile(images, maptype, name, w, h):
-    """A map tile at a size (cached; None where the map has no tile)."""
-    key = (maptype, name, w, h)
-    if key not in _tiles:
-        from PIL import Image
-        path = os.path.join(images, "staticmaps", maptype, f"{name}.{STATIC_FILES[maptype]}")
-        tile = None
-        if os.path.exists(path):
-            with Image.open(path) as source:
-                if source.format == "JPEG":
-                    source.draft("RGB", (w, h))   # decode JPEG at a reduced size where possible
-                tile = source.convert("RGB")
-                if tile.size != (w, h):
-                    tile = tile.resize((w, h), Image.LANCZOS)
-        if len(_tiles) > 4000:
-            _tiles.clear()
-        _tiles[key] = tile
-    return _tiles[key]
+    """Read one tile from disk and decode only as much detail as the request uses."""
+    from PIL import Image
+
+    path = os.path.join(images, "staticmaps", maptype, f"{name}.{STATIC_FILES[maptype]}")
+    if not os.path.exists(path):
+        return None
+    with Image.open(path) as source:
+        if source.format == "JPEG":
+            source.draft("RGB", (w, h))
+        tile = source.convert("RGB")
+    if tile.size == (w, h):
+        return tile
+    with tile:
+        return tile.resize((w, h), Image.LANCZOS)
 
 
 def draw_icon(image, draw, images, icon, color, x, y):
