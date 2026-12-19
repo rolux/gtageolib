@@ -160,6 +160,49 @@ inside Leonida; outside: the water body alone (or "International waters").
         }
         return [cx, cy]
     }
+    // GeoLib rings are counterclockwise on the outside and clockwise around holes.
+    function areaMoments(rings) {
+        let area = 0, xMoment = 0, yMoment = 0
+        for (const ring of rings) for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+            const [x0, y0] = ring[j], [x1, y1] = ring[i]
+            const cross = x0 * y1 - x1 * y0
+            area += cross
+            xMoment += (x0 + x1) * cross
+            yMoment += (y0 + y1) * cross
+        }
+        return [area, xMoment, yMoment]
+    }
+
+    function areaSearchPoint(parts, bounds) {
+        let area = 0, xMoment = 0, yMoment = 0
+        for (const part of parts) {
+            area += part.moments[0]
+            xMoment += part.moments[1]
+            yMoment += part.moments[2]
+        }
+        const center = area ? [xMoment / (3 * area), yMoment / (3 * area)]
+            : [(bounds[0] + bounds[2]) / 2, (bounds[1] + bounds[3]) / 2]
+        const [x, y] = center
+        for (const part of parts) {
+            const [west, south, east, north] = part.box
+            if (x >= west && x <= east && y >= south && y <= north && inside(part.rings, x, y)) return center
+        }
+        // If the centroid falls between islands or in a hole, use the closest
+        // representative point that lies inside a piece of this same region.
+        let best = center, distance = Infinity
+        for (const part of parts) {
+            if (part.representative === undefined) {
+                const point = pointIn(part.rings, part.box)
+                part.representative = inside(part.rings, ...point) ? point : null
+            }
+            const point = part.representative
+            if (!point) continue
+            const d = (point[0] - x) ** 2 + (point[1] - y) ** 2
+            if (d < distance) { best = point; distance = d }
+        }
+        return best
+    }
+
     // area of polygons [[outer, hole, ...], ...] (node indices), holes subtracted
     function areaOf(polygons, nodes) {
         let total = 0
@@ -437,19 +480,19 @@ inside Leonida; outside: the water body alone (or "International waters").
             for (const pr of this.premises)
                 items.push({type: "premise", id: "premise:" + pr.index, name: pr.name, point: pointIn(pr.rings, pr.box),
                             bounds: pr.box, detail: ""})
-            // areas: one item per value (and county), the point inside its largest piece
+            // areas: one item per value (and county), centered on the whole area
             const areas = new Map()
             const fields = ["neighborhood", "sublocality_level_1", "locality", "administrative_area_level_3",
                             "colloquial_area", "administrative_area_level_2", "natural_feature", "postal_code"]
             for (const p of this.pieces) {
                 if (!p.props.administrative_area_level_1) continue
+                const part = {rings: p.rings, box: p.box, moments: areaMoments(p.rings)}
                 for (const f of fields) {
                     const v = p.props[f]
                     if (v === null) continue
                     const k = this.key(f, v, p.props)
-                    const a = areas.get(k) || {field: f, value: v, props: p.props, largest: null, size: -1}
-                    const size = (p.box[2] - p.box[0]) * (p.box[3] - p.box[1])
-                    if (size > a.size) { a.size = size; a.largest = p }
+                    const a = areas.get(k) || {field: f, value: v, props: p.props, parts: []}
+                    a.parts.push(part)
                     areas.set(k, a)
                 }
             }
@@ -457,8 +500,9 @@ inside Leonida; outside: the water body alone (or "International waters").
                 const parent = a.field === "administrative_area_level_2" ? "Leonida"
                     : [a.props.locality || a.props.administrative_area_level_3, a.props.administrative_area_level_2]
                         .filter(v => v && v !== a.value).join(", ")
-                items.push({type: a.field, id: k, name: a.value, point: pointIn(a.largest.rings, a.largest.box),
-                            bounds: this.bounds.get(k), detail: parent})
+                const bounds = this.bounds.get(k)
+                items.push({type: a.field, id: k, name: a.value, point: areaSearchPoint(a.parts, bounds),
+                            bounds, detail: parent})
             }
             for (const w of this.water) {
                 const k = "water|" + w.name

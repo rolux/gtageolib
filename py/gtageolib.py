@@ -223,6 +223,49 @@ def point_in(rings, b):
     return [cx, cy]
 
 
+def area_moments(rings):
+    """Signed area and first moments. GeoLib outer rings are CCW and holes are CW."""
+    area = x_moment = y_moment = 0
+    for ring in rings:
+        x0, y0 = ring[-1]
+        for x1, y1 in ring:
+            cross = x0 * y1 - x1 * y0
+            area += cross
+            x_moment += (x0 + x1) * cross
+            y_moment += (y0 + y1) * cross
+            x0, y0 = x1, y1
+    return area, x_moment, y_moment
+
+
+def area_search_point(parts, bounds):
+    area = x_moment = y_moment = 0
+    for part in parts:
+        a, mx, my = part["moments"]
+        area += a
+        x_moment += mx
+        y_moment += my
+    center = ([x_moment / (3 * area), y_moment / (3 * area)] if area else
+              [(bounds[0] + bounds[2]) / 2, (bounds[1] + bounds[3]) / 2])
+    x, y = center
+    for part in parts:
+        west, south, east, north = part["box"]
+        if west <= x <= east and south <= y <= north and inside(part["rings"], x, y):
+            return center
+    # Islands and holes can leave the centroid outside. Use the closest interior representative.
+    best, distance = center, float("inf")
+    for part in parts:
+        if "representative" not in part:
+            point = point_in(part["rings"], part["box"])
+            part["representative"] = point if inside(part["rings"], *point) else None
+        point = part["representative"]
+        if point is None:
+            continue
+        d = (point[0] - x) ** 2 + (point[1] - y) ** 2
+        if d < distance:
+            best, distance = point, d
+    return best
+
+
 def area_of(polygons, nodes):
     total = 0.0
     for poly in polygons:
@@ -491,30 +534,30 @@ class Geo:
         for pr in self.premises:
             items.append({"type": "premise", "id": f"premise:{pr['index']}", "name": pr["name"],
                           "point": point_in(pr["rings"], pr["box"]), "bounds": pr["box"], "detail": ""})
-        # areas: one item per value (and county), the point inside its largest piece
+        # areas: one item per value (and county), centered on the whole area
         fields = ["neighborhood", "sublocality_level_1", "locality", "administrative_area_level_3",
                   "colloquial_area", "administrative_area_level_2", "natural_feature", "postal_code"]
         areas = {}
         for p in self.pieces:
             if not p["props"]["administrative_area_level_1"]:
                 continue
+            part = {"rings": p["rings"], "box": p["box"], "moments": area_moments(p["rings"])}
             for f in fields:
                 v = p["props"][f]
                 if v is None:
                     continue
                 k = self.key(f, v, p["props"])
-                a = areas.setdefault(k, {"field": f, "value": v, "props": p["props"], "largest": None, "size": -1})
-                size = (p["box"][2] - p["box"][0]) * (p["box"][3] - p["box"][1])
-                if size > a["size"]:
-                    a["size"], a["largest"] = size, p
+                a = areas.setdefault(k, {"field": f, "value": v, "props": p["props"], "parts": []})
+                a["parts"].append(part)
         for k, a in areas.items():
             props = a["props"]
             parent = ("Leonida" if a["field"] == "administrative_area_level_2" else
                       ", ".join(v for v in (props["locality"] or props["administrative_area_level_3"],
                                             props["administrative_area_level_2"]) if v and v != a["value"]))
+            bounds = self.bounds[k]
             items.append({"type": a["field"], "id": k, "name": a["value"],
-                          "point": point_in(a["largest"]["rings"], a["largest"]["box"]),
-                          "bounds": self.bounds[k], "detail": parent})
+                          "point": area_search_point(a["parts"], bounds),
+                          "bounds": bounds, "detail": parent})
         ids = {it["id"] for it in items}
         for w in self.water:
             k = "water|" + w["name"]

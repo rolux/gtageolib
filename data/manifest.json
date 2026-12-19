@@ -87,7 +87,7 @@
       "postal_code",
       "natural_feature"
     ],
-    "description": "pieces: partition of the frame, every piece with all fields, so one point-in-polygon test gives the whole place hierarchy; water: water bodies, rough outlines, naming water where data/land/land_1m.bin says water",
+    "description": "pieces: partition of the frame, every piece with all fields, so one point-in-polygon test gives the whole place hierarchy; water: water bodies, rough outlines, naming water where data/land_1m.bin says water",
     "generator": "make/make_geocoding.py",
     "inputs": [
       "regions/segments/layer_2_regions.json",
@@ -97,7 +97,7 @@
       "regions/segments/layer_9_combined.json",
       "regions/region_shapes.json"
     ],
-    "generated": "2026-12-17"
+    "generated": "2026-12-19"
   },
   "routes": {
     "file": "routes.json",
@@ -159,7 +159,7 @@
       "regions/segments/layer_7_properties.json",
       "SixNG_work/out/gameshapes/locations.jsonl"
     ],
-    "generated": "2026-12-17"
+    "generated": "2026-12-19"
   },
   "categories": {
     "file": "categories.json",
