@@ -97,7 +97,7 @@
       "regions/segments/layer_9_combined.json",
       "regions/region_shapes.json"
     ],
-    "generated": "2026-12-19"
+    "generated": "2026-12-20"
   },
   "routes": {
     "file": "routes.json",
@@ -147,7 +147,7 @@
     "inputs": [
       "gtadb.org/map/data/6/landmarks.json"
     ],
-    "generated": "2026-12-18"
+    "generated": "2026-12-20"
   },
   "premises": {
     "file": "premises.json",
