@@ -1345,8 +1345,27 @@ inside Leonida; outside: the water body alone (or "International waters").
             addStep(steps, mode, "", m, this.modeSeconds(mode, prior, to, m), prior, to)
             return pts
         }
+        // Some interiors rasterize as a small land pocket surrounded by their own building.
+        // On failed access, only open a footprint that encloses the whole reachable pocket.
+        enclosingBuilding(closed, open) {
+            const G = this.grid, walls = new Set()
+            for (let cell = 0; cell < closed.length; cell++) {
+                if (!closed[cell]) continue
+                const r = Math.floor(cell / G.w), c = cell % G.w
+                if (G.cells[cell] !== LAND || r === 0 || c === 0 || r === G.h - 1 || c === G.w - 1) return null
+                for (const [dx, dy] of NEIGHBORS) {
+                    const next = cell + dy * G.w + dx
+                    if (closed[next]) continue
+                    if (this.passable(next, open)) return null
+                    walls.add(next)
+                }
+            }
+            if (!walls.size) return null
+            const footprint = this.openBuildings(walls.values().next().value)
+            return [...walls].every(cell => footprint.has(cell)) ? footprint : null
+        }
         // from a point across open ground to the nearest (in time) node of the network
-        connector(point, goals, open) {
+        connector(point, goals, open, retryEnclosed = true) {
             const G = this.grid, total = G.w * G.h
             const startCell = this.cellFor(point)   // in water: swims (Leonida jumped to the nearest land cell)
             const cost = new Float64Array(total).fill(Infinity), prev = new Int32Array(total).fill(-1)
@@ -1374,7 +1393,13 @@ inside Leonida; outside: the water body alone (or "International waters").
                     cost[next] = cand; prev[next] = cell; q.push(cand, next)
                 }
             }
-            if (goalNode < 0) throw new Error("gtageolib: no road can be reached from this place")
+            if (goalNode < 0) {
+                if (retryEnclosed && goals.size && G.cells[startCell] === LAND) {
+                    const footprint = this.enclosingBuilding(closed, open)
+                    if (footprint) return this.connector(point, goals, new Set([...open, ...footprint]), false)
+                }
+                throw new Error("gtageolib: no road can be reached from this place")
+            }
             const cells = [goalCell]
             while (cells[cells.length - 1] !== startCell) cells.push(prev[cells[cells.length - 1]])
             cells.reverse()
@@ -1382,7 +1407,7 @@ inside Leonida; outside: the water body alone (or "International waters").
             const first = this.center(startCell), m0 = dist(point, first), mode0 = this.cellMode(startCell)
             addStep(steps, mode0, "", m0, this.modeSeconds(mode0, point, first, m0), point, first)
             this.cellSteps(steps, cells, first, this.nodes[goalNode])
-            return {node: goalNode, steps}
+            return {node: goalNode, steps, open}
         }
         directPath(a, b, open) {
             const G = this.grid, total = G.w * G.h, start = this.cellFor(a), goal = this.cellFor(b)
@@ -1424,7 +1449,7 @@ inside Leonida; outside: the water body alone (or "International waters").
             const goals = roadMode === "drive" ? this.driveGoals : this.walkGoals
             const sc = this.connector(a, goals, open)
             const access = sc.steps.reduce((s, x) => s + x.meters, 0)
-            if (dist(a, b) < access) return this.directPath(a, b, open)
+            if (dist(a, b) < access) return this.directPath(a, b, sc.open)
             const ec = this.connector(b, goals, open)
             const accessSeconds = sc.steps.reduce((s, x) => s + x.seconds, 0)
             const path = this.shortestPath(sc.node, ec.node, links, modes, departure + accessSeconds * GAME_MS_PER_REAL_SECOND)

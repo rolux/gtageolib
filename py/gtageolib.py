@@ -1594,7 +1594,26 @@ class Router:
         m = dist(prior, end)
         add_step(steps, mode, "", m, self.mode_seconds(mode, prior, end, m), prior, end)
 
-    def connector(self, point, goals, open_buildings):
+    def enclosing_building(self, closed, open_buildings):
+        """Find a single building footprint that encloses the whole reachable land pocket."""
+        G, walls = self.grid, set()
+        for cell in closed:
+            row, col = divmod(cell, G["w"])
+            if G["cells"][cell] != LAND or row in (0, G["h"] - 1) or col in (0, G["w"] - 1):
+                return None
+            for dx, dy, _ in NEIGHBORS:
+                nxt = cell + dy * G["w"] + dx
+                if nxt in closed:
+                    continue
+                if G["cells"][nxt] != BUILDING or nxt in open_buildings:
+                    return None
+                walls.add(nxt)
+        if not walls:
+            return None
+        footprint = self.open_buildings(next(iter(walls)))
+        return footprint if walls <= footprint else None
+
+    def connector(self, point, goals, open_buildings, retry_enclosed=True):
         """From a point across open ground to the network node that is quickest to reach."""
         start = self.cell_for(point)               # in water it swims (Leonida jumped to the nearest land)
         cost, prev, closed = {start: 0.0}, {}, set()
@@ -1620,6 +1639,10 @@ class Router:
                     cost[nxt], prev[nxt] = candidate, cell
                     heapq.heappush(queue, (candidate, nxt))
         if goal_node < 0:
+            if retry_enclosed and goals and self.grid["cells"][start] == LAND:
+                footprint = self.enclosing_building(closed, open_buildings)
+                if footprint:
+                    return self.connector(point, goals, open_buildings | footprint, retry_enclosed=False)
             raise RuntimeError("gtageolib: no road can be reached from this place")
         cells = [goal_cell]
         while cells[-1] != start:
@@ -1630,7 +1653,7 @@ class Router:
         mode, m = self.cell_mode(start), dist(point, first)
         add_step(steps, mode, "", m, self.mode_seconds(mode, point, first, m), point, first)
         self.cell_steps(steps, cells, first, self.nodes[goal_node])
-        return {"node": goal_node, "steps": steps}
+        return {"node": goal_node, "steps": steps, "open": open_buildings}
 
     def direct_path(self, a, b, open_buildings):
         """A* across open ground, for places closer to each other than to the network."""
@@ -1676,7 +1699,7 @@ class Router:
         goals = self.drive_goals if road_mode == "drive" else self.walk_goals
         start = self.connector(a, goals, opened)
         if dist(a, b) < sum(s["meters"] for s in start["steps"]):
-            return self.direct_path(a, b, opened)
+            return self.direct_path(a, b, start["open"])
         end = self.connector(b, goals, opened)
         access_seconds = sum(s["seconds"] for s in start["steps"])
         path = self.shortest_path(start["node"], end["node"], links, modes,
