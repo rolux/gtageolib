@@ -867,6 +867,7 @@ class Geo:
         """The formatted address of a list of address components."""
         def get(t):
             return next((c for c in components if c["types"][0] == t), None)
+        state = get("administrative_area_level_1")
         first = 1 if components[0]["types"][0] == "plus_code" else 0
         head, name = components[first]["types"][0], components[first]["long_name"]
         if head == "country":
@@ -879,14 +880,14 @@ class Geo:
         for t in ("plus_code", "point_of_interest", "premise", "route", "intersection", "natural_feature",
                   "neighborhood", "sublocality_level_1"):
             c = get(t)
-            if t == "natural_feature" and head != "natural_feature":
+            if t == "natural_feature" and state and head != "natural_feature":
                 continue
             v = c and (c["short_name"] if t in ("route", "intersection") else c["long_name"])
             if v and v not in parts:
                 parts.append(v)
         place = get("locality") or get("administrative_area_level_3")
         postal = get("postal_code")
-        if not get("administrative_area_level_1"):
+        if not state:
             return ", ".join(parts) or "International waters"
         if place and place["long_name"] not in parts:
             parts.append(place["long_name"])
@@ -924,7 +925,7 @@ class Geo:
             return [self.component(f, v) for f, v in chain[i:]]
 
         # the point of interest wins over the road; a landmark keeps the street of its own address
-        poi = self.nearest_point(x, y) if in_leonida else None
+        poi = self.nearest_point(x, y)
         if not in_leonida:
             road = None
         elif poi and poi["street"]:
@@ -949,7 +950,11 @@ class Geo:
                 if pr["ours"]:
                     component["community"] = True
                 premise.append(component)
-            r = make(TYPES["point_of_interest"], [c, *premise, *route, *below(0)], [px - d, py - d, px + d, py + d], place_id=poi["id"])
+            area = below(0)
+            if not in_leonida:
+                name = (water["name"] if water else p["natural_feature"]) or "International waters"
+                area.insert(0, self.component("natural_feature", name))
+            r = make(TYPES["point_of_interest"], [c, *premise, *route, *area], [px - d, py - d, px + d, py + d], place_id=poi["id"])
             r["geometry"]["location"], r["geometry"]["location_type"] = poi["point"], "ROOFTOP"
             del r["geometry"]["bounds"]
             out["results"].append(r)

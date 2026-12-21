@@ -815,6 +815,7 @@ inside Leonida; outside: the water body alone (or "International waters").
             // components: most specific first; prints premise / water, neighborhood, district,
             // "<locality or territory>", "LE <postal>", "USA"
             const get = t => components.find(c => c.types[0] === t)
+            const state = get("administrative_area_level_1")
             const first = components[0].types[0] === "plus_code" ? 1 : 0
             const head = components[first].types[0], name = components[first].long_name
             if (head === "country") return COUNTRY.long_name
@@ -825,13 +826,12 @@ inside Leonida; outside: the water body alone (or "International waters").
             for (const t of ["plus_code", "point_of_interest", "premise", "route", "intersection", "natural_feature", "neighborhood",
                              "sublocality_level_1"]) {
                 const c = get(t)
-                if (t === "natural_feature" && head !== "natural_feature") continue   // land: component only
+                if (t === "natural_feature" && state && head !== "natural_feature") continue   // land: component only
                 const v = c && (t === "route" || t === "intersection" ? c.short_name : c.long_name)
                 if (v && !parts.includes(v)) parts.push(v)
             }
             const place = get("locality") || get("administrative_area_level_3")
             const postal = get("postal_code")
-            const state = get("administrative_area_level_1")
             if (!state) return parts.join(", ") || "International waters"   // open water outside Leonida
             if (place && !parts.includes(place.long_name)) parts.push(place.long_name)
             parts.push("LE" + (postal ? " " + postal.long_name : ""), COUNTRY.short_name)
@@ -868,7 +868,7 @@ inside Leonida; outside: the water body alone (or "International waters").
             }
             const below = i => chain.slice(i).map(([f, v]) => this.component(f, v))
             // the point of interest wins over the road: a landmark's route is the road nearest to it
-            const poi = p.administrative_area_level_1 ? this.nearestPoint(x, y) : null
+            const poi = this.nearestPoint(x, y)
             const roadAt = poi ? poi.point : [x, y]
             // on water, only roads right there (bridges, causeways): within 10 m
             const road = !p.administrative_area_level_1 ? null
@@ -884,8 +884,13 @@ inside Leonida; outside: the water body alone (or "International waters").
                 const pr = poi.premise
                 const premiseC = pr ? [{long_name: pr.name, short_name: pr.name, types: TYPES.premise,
                     ...(pr.approximate ? {approximate: true} : {}), ...(pr.ours ? {community: true} : {})}] : []
+                const area = below(0)
+                if (!p.administrative_area_level_1) {
+                    const name = water?.name || p.natural_feature || "International waters"
+                    area.unshift(this.component("natural_feature", name))
+                }
                 const d = this.options.landmarkDistance
-                const r = make(TYPES.point_of_interest, [c, ...premiseC, ...routeC, ...below(0)],
+                const r = make(TYPES.point_of_interest, [c, ...premiseC, ...routeC, ...area],
                                [poi.point[0] - d, poi.point[1] - d, poi.point[0] + d, poi.point[1] + d],
                                {place_id: poi.id})
                 r.geometry.location = poi.point
