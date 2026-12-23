@@ -97,7 +97,7 @@
       "regions/segments/layer_9_combined.json",
       "regions/region_shapes.json"
     ],
-    "generated": "2026-12-20"
+    "generated": "2026-12-23"
   },
   "routes": {
     "file": "routes.json",
@@ -159,7 +159,7 @@
       "regions/segments/layer_7_properties.json",
       "SixNG_work/out/gameshapes/locations.jsonl"
     ],
-    "generated": "2026-12-20"
+    "generated": "2026-12-23"
   },
   "categories": {
     "file": "categories.json",
