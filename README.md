@@ -158,3 +158,19 @@ The formatted address of a list of address components.
 ## License
 
 MIT (code) / CC BY 4.0 (data). Attribution: gtadb.org and all contributors.
+
+## Disclaimer
+
+GTAGEOLIB (THE "SOFTWARE") AND ANY ACCOMPANYING GEOGRAPHIC DATA (THE "DATA") ARE PROVIDED "AS IS" AND "AS AVAILABLE", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, POSITIONAL ACCURACY, AND NONINFRINGEMENT.
+
+**1. No Guarantee of Accuracy.** The Data may contain errors, omissions, or outdated information. Roads, waterways, buildings, businesses, and administrative boundaries in the State of Leonida are subject to change without notice. Nothing in the Data constitutes a legal survey, a nautical or aeronautical chart, or evidence of title to real property.
+
+**2. Navigation.** The Data is not intended to be the sole means of navigation on land, at sea, or in the air. Users operating a vehicle, vessel, or aircraft in Leonida do so at their own risk and remain solely responsible for observing posted signs, prevailing conditions, wildlife, and the lawful instructions of local authorities. A route returned by the Software does not imply that such route is safe, lawful, or passable, or that the user has a right of access.
+
+**3. Third-Party Rights.** The Data may contain names, trademarks, service marks, and trade dress of businesses, institutions, and public bodies operating in Leonida. All such marks are the property of their respective owners and are used for identification purposes only. Their inclusion does not imply any affiliation with, or sponsorship or endorsement by, such owners, nor any opinion as to the quality, legality, or continued existence of their goods and services. No warranty of noninfringement is given in this respect. For the avoidance of doubt, neither gtadb.org nor the authors of the Software are affiliated with rockstargames.com.
+
+**4. Limitation of Liability.** IN NO EVENT SHALL THE AUTHORS, CONTRIBUTORS, OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY, WHETHER IN CONTRACT, TORT, OR OTHERWISE, ARISING FROM OR IN CONNECTION WITH THE USE OF THE DATA IN LEONIDA, INCLUDING BUT NOT LIMITED TO LOSS OF VEHICLE, CARGO, INCOME, OR LIBERTY, MEDICAL EXPENSES, IMPOUND FEES, MISSED APPOINTMENTS, AND ENCOUNTERS WITH PREDATORY SPECIES, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+**5. Emergencies.** The Data must not be relied upon in an emergency, including any emergency caused by the user.
+
+**6. Severability.** If any provision of this disclaimer is held to be unenforceable in Leonida or any other jurisdiction, the remaining provisions shall remain in full force and effect.
