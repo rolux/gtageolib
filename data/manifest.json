@@ -147,7 +147,7 @@
     "inputs": [
       "gtadb.org/map/data/6/landmarks.json"
     ],
-    "generated": "2026-12-23"
+    "generated": "2026-12-27"
   },
   "premises": {
     "file": "premises.json",
