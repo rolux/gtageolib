@@ -1051,10 +1051,12 @@ inside Leonida; outside: the water body alone (or "International waters").
             const ramp = i => (R.nodes[i][3] & rampBits) !== 0
             this.names = routes.names
             this.edges = []   // [a, b, class, oneway (0 both, 1 a->b, 2 b->a), speed km/h, name, ramp]
-            for (const [ids, cls, name, mph, fwd, back] of R.ways) {
+            // oneway is for routing: 0 also on one-way roads that the game's GPS may use both ways
+            const gpsBothWays = new Set(R.gps_both_ways || [])
+            for (const [way, [ids, cls, name, mph, fwd, back]] of R.ways.entries()) {
                 const c = routes.classes[cls]
                 if (ROUTE_SKIP.has(c)) continue
-                const oneway = fwd > 0 && back === 0 ? 1 : back > 0 && fwd === 0 ? 2 : 0
+                const oneway = gpsBothWays.has(way) ? 0 : fwd > 0 && back === 0 ? 1 : back > 0 && fwd === 0 ? 2 : 0
                 for (let i = 1; i < ids.length; i++)
                     this.edges.push([ids[i - 1], ids[i], c, oneway, mph > 0 ? mph * KMH_PER_MPH : SPEED.default, name,
                                      ramp(ids[i - 1]) && ramp(ids[i])])

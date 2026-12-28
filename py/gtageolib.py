@@ -1275,12 +1275,16 @@ class Router:
                 ramp_bits |= 1 << routes["node_flags"].index(flag)
         ramp = [(n[3] & ramp_bits) != 0 for n in R["nodes"]]
         # edges: a, b, class, oneway (0 both, 1 a->b, 2 b->a), km/h, name index, ramp
+        # oneway is for routing: 0 also on one-way roads that the game's GPS may use both ways
+        gps_both_ways = set(R.get("gps_both_ways", ()))
         self.edges = []
-        for ids, cls, name, mph, forward, backward, *_ in R["ways"]:
+        for way, (ids, cls, name, mph, forward, backward, *_) in enumerate(R["ways"]):
             c = routes["classes"][cls]
             if c in ROUTE_SKIP:
                 continue
             oneway = 1 if forward > 0 and backward == 0 else 2 if backward > 0 and forward == 0 else 0
+            if way in gps_both_ways:
+                oneway = 0
             kmh = mph * KMH_PER_MPH if mph > 0 else SPEED["default"]
             for a, b in zip(ids, ids[1:]):
                 self.edges.append((a, b, c, oneway, kmh, name, ramp[a] and ramp[b]))

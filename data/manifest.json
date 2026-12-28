@@ -101,7 +101,7 @@
   },
   "routes": {
     "file": "routes.json",
-    "format": "JSON: classes, names, node_flags, roads {nodes, ways} (see make/make_routes.py); pruned (make/prune_routes.py: transit and ramp nodes kept, Douglas-Peucker 1.0 m)",
+    "format": "JSON: classes, names, node_flags, roads {nodes, ways, gps_both_ways} (see make/make_routes.py); pruned (make/prune_routes.py: transit and ramp nodes kept, Douglas-Peucker 1.0 m)",
     "crs": "game meters, x east, y north, z up",
     "road_way": [
       "nodes",
