@@ -1293,7 +1293,10 @@ class Router:
             self.buckets.setdefault((math.floor(p[0] / 10), math.floor(p[1] / 10)), []).append(i)
         self.schedules = schedules
         self.prepare_ferries()
-        self.drive = self.build_drive()
+        flags = routes["node_flags"]
+        no_gps_bit = 1 << flags.index("PNF_NoGps") if "PNF_NoGps" in flags else 0
+        no_gps = [bool(n[3] & no_gps_bit) for n in R["nodes"]]
+        self.drive = self.build_drive(no_gps)
         self.drive_goals = self.build_goals(self.drive)
         self.walk = self.walk_goals = None         # built on the first walking / transit request
 
@@ -1358,9 +1361,11 @@ class Router:
             links[a].append((b, -1, s, {"kind": "ferry", "ferry": f, "meters": f["meters"], "points": f["points"]}))
             links[b].append((a, -1, s, {"kind": "ferry", "ferry": f, "meters": f["meters"], "points": f["points"][::-1]}))
 
-    def build_drive(self):
+    def build_drive(self, no_gps):
         links = [[] for _ in self.nodes]
         for i, (a, b, _, oneway, kmh, *_) in enumerate(self.edges):
+            if no_gps[a] or no_gps[b]:
+                continue
             s = seconds_for(dist(self.nodes[a], self.nodes[b]), kmh)
             if oneway != 2:
                 links[a].append((b, i, s, None))

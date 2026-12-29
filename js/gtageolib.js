@@ -1070,7 +1070,10 @@ inside Leonida; outside: the water body alone (or "International waters").
             })
             this.schedules = schedules
             this.prepareFerries()
-            this.drive = this.buildDrive()
+            const noGpsIndex = routes.node_flags.indexOf("PNF_NoGps")
+            const noGpsBit = noGpsIndex < 0 ? 0 : 1 << noGpsIndex
+            const noGps = R.nodes.map(n => (n[3] & noGpsBit) !== 0)
+            this.drive = this.buildDrive(noGps)
             this.driveGoals = this.buildGoals(this.drive)
             this.walk = null   // built on the first walking / transit request
         }
@@ -1129,10 +1132,11 @@ inside Leonida; outside: the water body alone (or "International waters").
             }
         }
 
-        buildDrive() {
+        buildDrive(noGps) {
             const links = Array.from({length: this.nodes.length}, () => [])
             this.edges.forEach((e, i) => {
                 const [a, b, , oneway, kmh] = e
+                if (noGps[a] || noGps[b]) return
                 const s = secondsFor(dist(this.nodes[a], this.nodes[b]), kmh)
                 if (oneway !== 2) links[a].push([b, i, s])
                 if (oneway !== 1) links[b].push([a, i, s])
