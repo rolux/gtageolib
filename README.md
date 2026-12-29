@@ -10,13 +10,14 @@ Geodata for all of Leonida, in JavaScript and Python.
 
 ### Module `gtageolib` (0.1.0)
 
-#### `gtageolib.load(base, land=False, roads=True, places=True, landmarks=None, elevation=False, routing=False, icons=None, landmark_distance=25, road_distance=25)`
+#### `gtageolib.load(base, land=False, roads=True, places=True, landmarks=None, elevation=False, routing=False, icons=None, landmark_distance=25, road_distance=25, buildings=False)`
 
 Load the data folder and return a Geo.
 base: path of the data folder. land: also load the 1 m land mask (33 MB; exact water outlines).
 roads, places: load the road network and the places (ATMs, bus stops, charging stations).
 landmarks: path of another landmarks file (False: none; default: the copy in the data folder).
 elevation: load the 10 m elevation grid. routing: everything compute_routes needs.
+buildings: load the vector footprints as geo.buildings.
 icons: base URL of the place icons (default: ../images/places/ next to the data).
 landmark_distance, road_distance: meters within which a point snaps to a place or a road (25).
 
@@ -45,6 +46,12 @@ Text as search compares it: lowercase, accents removed.
 True if (x, y) is inside the rings ([[x, y], ...] each), even-odd: holes and several parts at once.
 
 ### `Geo` (returned by `load`)
+
+`geo.buildings` holds the optional 2D footprints from `data/buildings.json`. Enable them with
+`buildings=True` in Python or `{buildings: true}` in JavaScript. Each building is `[id, polygons]`
+with a game building ID or null. Each polygon contains an exterior ring followed by any holes.
+Rings index the shared `nodes` array of `[x, y]` coordinates in game meters. Routing uses the
+smaller derived `terrain_10m.bin` grid, whose cells describe water, land, and building obstacles.
 
 #### `geo.geocode(location=None, address=None, limit=10)`
 

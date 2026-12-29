@@ -311,12 +311,13 @@ class Index:
 # ------------------------------------------------------------------------------ loading
 
 def load(base, land=False, roads=True, places=True, landmarks=None, elevation=False, routing=False,
-         icons=None, landmark_distance=25, road_distance=25):
+         icons=None, landmark_distance=25, road_distance=25, buildings=False):
     """Load the data folder and return a Geo.
     base: path of the data folder. land: also load the 1 m land mask (33 MB; exact water outlines).
     roads, places: load the road network and the places (ATMs, bus stops, charging stations).
     landmarks: path of another landmarks file (False: none; default: the copy in the data folder).
     elevation: load the 10 m elevation grid. routing: everything compute_routes needs.
+    buildings: load the vector footprints as geo.buildings.
     icons: base URL of the place icons (default: ../images/places/ next to the data).
     landmark_distance, road_distance: meters within which a point snaps to a place or a road (25)."""
     def read(name, binary=False):
@@ -338,6 +339,7 @@ def load(base, land=False, roads=True, places=True, landmarks=None, elevation=Fa
     extra = {
         "routes": read(manifest["routes"]["file"]) if roads or routing else None,
         "landmarks": landmarks_data,
+        "buildings": read(manifest["buildings"]["file"]) if buildings else None,
         "places": read(manifest["places"]["file"]) if places else None,
         "categories": read(manifest["categories"]["file"]) if "categories" in manifest else [],
         "elevation": read(manifest["elevation_10m"]["file"], True) if elevation or routing else None,
@@ -357,8 +359,9 @@ def load(base, land=False, roads=True, places=True, landmarks=None, elevation=Fa
 class Geo:
     def __init__(self, manifest, geocoding, premises, land=None, routes=None, landmarks=None, places=None,
                  categories=(), elevation=None, schedules=None, terrain=None, icons="",
-                 landmark_distance=25, road_distance=25):
+                 landmark_distance=25, road_distance=25, buildings=None):
         self.manifest = manifest
+        self.buildings = buildings
         self.version = VERSION
         self.landmark_distance, self.road_distance = landmark_distance, road_distance
         g, s = geocoding, geocoding["strings"]

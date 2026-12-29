@@ -194,7 +194,7 @@
     "generator": "make/make_terrain_grid.py",
     "inputs": [
       "data/land_1m.bin",
-      "make/_build/buildings.json"
+      "data/buildings.json"
     ],
     "generated": "2026-12-17"
   },
@@ -225,5 +225,23 @@
       "projects/satellite/tiles/<CELL> 4.png"
     ],
     "generated": "2026-12-18"
+  },
+  "buildings": {
+    "file": "buildings.json",
+    "format": "JSON: nodes, buildings [[id or null, polygons]] (see make/make_buildings.py)",
+    "crs": "game meters, x east, y north",
+    "frame": [
+      -10752,
+      -9216,
+      5120,
+      10752
+    ],
+    "generator": "make/make_buildings.py",
+    "inputs": [
+      "levels.rpf archive 800 (pause-menu map)",
+      "data.rpf entry 338 (building catalog)",
+      "Codex/L9/pause_menu_map (decoders)"
+    ],
+    "generated": "2026-12-13"
   }
 }

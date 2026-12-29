@@ -285,13 +285,14 @@ inside Leonida; outside: the water body alone (or "International waters").
     // options: land (load land_1m: exact water names), roads, places (default true), landmarks (URL of a
     // landmarks file, e.g. the live gtadb.org/map/data/6/landmarks.json; false: none; default: the copy),
     // elevation (load the 10 m elevation grid, 5.9 MB), routing (also schedules and the 10 m terrain grid), landmarkDistance, roadDistance (meters, default 25)
+    // buildings: load the vector footprints as geo.buildings.
     async function load(base, options) {
         options = options || {}
         base = base.endsWith("/") ? base : base + "/"
         const manifest = await fetchData(base, "manifest.json")
         const landmarks = options.landmarks === false ? null
             : options.landmarks ? fetchData("", options.landmarks) : fetchData(base, manifest.landmarks.file)
-        const [geocoding, premises, land, routes, lm, places, categories, elevation] = await Promise.all([
+        const [geocoding, premises, land, routes, lm, places, categories, elevation, buildings] = await Promise.all([
             fetchData(base, manifest.geocoding.file),
             fetchData(base, manifest.premises.file),
             options.land ? fetchData(base, manifest.land_1m.file, true) : null,
@@ -300,11 +301,12 @@ inside Leonida; outside: the water body alone (or "International waters").
             options.places === false ? null : fetchData(base, manifest.places.file),
             manifest.categories ? fetchData(base, manifest.categories.file) : [],
             options.elevation || options.routing ? fetchData(base, manifest.elevation_10m.file, true) : null,
+            options.buildings ? fetchData(base, manifest.buildings.file) : null,
         ])
         const [schedules, terrain] = options.routing ? await Promise.all([
             fetchData(base, manifest.schedules.file), fetchData(base, manifest.terrain_10m.file, true)]) : [null, null]
         const icons = options.icons || base + "../images/places/"
-        return new Geo(manifest, geocoding, premises, land, {...options, routes, landmarks: lm, places, categories, icons, elevation, schedules, terrain})
+        return new Geo(manifest, geocoding, premises, land, {...options, routes, landmarks: lm, places, categories, icons, elevation, schedules, terrain, buildings})
     }
 
     // ---------------------------------------------------------------- lookups
@@ -314,6 +316,7 @@ inside Leonida; outside: the water body alone (or "International waters").
             this.options = {...DEFAULTS}
             for (const k of Object.keys(DEFAULTS)) if (extra[k] !== undefined) this.options[k] = extra[k]
             this.manifest = manifest
+            this.buildings = extra.buildings ?? null
             this.version = VERSION
             const g = geocoding, s = g.strings
             this.fields = g.fields
