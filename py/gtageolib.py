@@ -1435,6 +1435,7 @@ class Router:
         no_gps = [bool(n[3] & no_gps_bit) for n in R["nodes"]]
         self.drive = self.build_drive(no_gps)
         self.drive_goals = self.build_goals(self.drive)
+        self.mainland_goals = None
         self.walk = self.walk_goals = None         # built on the first walking / transit request
 
     def node_at(self, point, max_meters=1):
@@ -1978,13 +1979,17 @@ class Router:
 
     # ------------------------------------------------------------------------ legs
 
-    def road_leg(self, a, b, road_mode, modes, departure):
+    def road_leg(self, a, b, road_mode, modes, departure, mainland=False):
         opened = self.open_buildings(self.cell_for(a), self.cell_for(b))
         if road_mode == "walk" and self.walk is None:
             self.walk = self.build_walk()
             self.walk_goals = self.build_goals(self.walk)
         links = self.drive if road_mode == "drive" else self.walk
         goals = self.drive_goals if road_mode == "drive" else self.walk_goals
+        if mainland:
+            if self.mainland_goals is None:
+                self.mainland_goals = self.build_goals([[arc for arc in arcs if not arc[3]] for arcs in self.drive])
+            goals = self.mainland_goals
         boat = modes.get("boat")
         start = self.connector(a, goals, opened, boat)
         if start is None:
@@ -1997,6 +2002,9 @@ class Router:
         access_seconds = sum(s["seconds"] for s in start["steps"])
         path = self.shortest_path(start["node"], end["node"], links, modes,
                                   departure + access_seconds * GAME_MS_PER_REAL_SECOND, access_seconds)
+        # Ferry links can join otherwise disconnected road networks. Try local roads first.
+        if not path and road_mode == "drive" and not modes.get("ferry") and not mainland and self.ferries:
+            return self.road_leg(a, b, road_mode, modes, departure, mainland=True)
         if not path:
             return None
         steps = [{**s, "points": list(s["points"])} for s in start["steps"]]

@@ -1626,11 +1626,15 @@ inside Leonida; outside: the water body alone (or "International waters").
         }
 
         // ------------------------------------------------ one leg
-        roadLeg(a, b, roadMode, modes, departure) {
+        roadLeg(a, b, roadMode, modes, departure, mainland = false) {
             const open = this.openBuildings(this.cellFor(a), this.cellFor(b))
             if (roadMode === "walk" && !this.walk) { this.walk = this.buildWalk(); this.walkGoals = this.buildGoals(this.walk) }
             const links = roadMode === "drive" ? this.drive : this.walk
-            const goals = roadMode === "drive" ? this.driveGoals : this.walkGoals
+            let goals = roadMode === "drive" ? this.driveGoals : this.walkGoals
+            if (mainland) {
+                this.mainlandGoals ??= this.buildGoals(this.drive.map(arcs => arcs.filter(arc => !arc[3])))
+                goals = this.mainlandGoals
+            }
             const sc = this.connector(a, goals, open, modes.boat)
             if (!sc) return null
             const access = sc.steps.reduce((s, x) => s + x.meters, 0)
@@ -1639,6 +1643,9 @@ inside Leonida; outside: the water body alone (or "International waters").
             if (!ec) return null
             const accessSeconds = sc.steps.reduce((s, x) => s + x.seconds, 0)
             const path = this.shortestPath(sc.node, ec.node, links, modes, departure + accessSeconds * GAME_MS_PER_REAL_SECOND, accessSeconds)
+            // Ferry links can join otherwise disconnected road networks. Try local roads first.
+            if (!path && roadMode === "drive" && !modes.ferry && !mainland && this.ferries.length)
+                return this.roadLeg(a, b, roadMode, modes, departure, true)
             if (!path) return null
             const steps = sc.steps.map(s => ({...s, points: s.points.slice()}))
             let ride = null, waitBefore = 0
