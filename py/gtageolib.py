@@ -345,6 +345,10 @@ def load(base, land=False, roads=True, places=True, landmarks=None, elevation=Fa
         "elevation": read(manifest["elevation_10m"]["file"], True) if elevation or routing else None,
         "schedules": read(manifest["schedules"]["file"]) if routing else None,
         "terrain": read(manifest["terrain_10m"]["file"], True) if routing else None,
+        "aviation": read(manifest["aviation"]["file"]) if routing and "aviation" in manifest else None,
+        "game_clock": read(manifest["game_clock"]["file"]) if routing and "game_clock" in manifest else None,
+        "vehicles": read(manifest["transit_schedule"]["file"])
+        if routing and "game_clock" in manifest and "transit_schedule" in manifest else None,
         "icons": icons if icons is not None else os.path.join(base, "..", "images", "places", ""),
         "landmark_distance": landmark_distance, "road_distance": road_distance,
     }
@@ -358,8 +362,9 @@ def load(base, land=False, roads=True, places=True, landmarks=None, elevation=Fa
 
 class Geo:
     def __init__(self, manifest, geocoding, premises, land=None, routes=None, landmarks=None, places=None,
-                 categories=(), elevation=None, schedules=None, terrain=None, icons="",
-                 landmark_distance=25, road_distance=25, buildings=None):
+                 categories=(), elevation=None, schedules=None, terrain=None, icons="", aviation=None,
+                 landmark_distance=25, road_distance=25, buildings=None, game_clock=None, vehicles=None):
+        self.game_clock = game_clock
         self.manifest = manifest
         self.buildings = buildings
         self.version = VERSION
@@ -405,7 +410,7 @@ class Geo:
         self.category_rows = list(categories or [])
         self.icon_base = icons
         self.load_points(landmarks, places)
-        self.router = (Router(self, routes, schedules, terrain, manifest["terrain_10m"])
+        self.router = (Router(self, routes, schedules, terrain, manifest["terrain_10m"], aviation, vehicles)
                        if schedules and terrain and routes else None)
         self.search_index = None
 
@@ -672,15 +677,19 @@ class Geo:
         if not routes:
             return
         nodes = routes["roads"]["nodes"]
+        flags = routes["node_flags"]
+        water_bit = 1 << flags.index("PNF_WaterNode") if "PNF_WaterNode" in flags else 0
         for ids, cls, name, *_ in routes["roads"]["ways"]:
             if not name or routes["classes"][cls] in ROAD_SKIP:
                 continue
             short = routes["names"][name]
             if not short or "unknown" in short:
                 continue
-            self.road_names.add(short)
             for a, b in zip(ids, ids[1:]):
                 pa, pb = nodes[a], nodes[b]
+                if pa[3] & pb[3] & water_bit:
+                    continue
+                self.road_names.add(short)
                 seg = (pa[0], pa[1], pb[0], pb[1], short)
                 for gx in cell_range(min(pa[0], pb[0]), max(pa[0], pb[0])):
                     for gy in cell_range(min(pa[1], pb[1]), max(pa[1], pb[1])):
@@ -1038,22 +1047,42 @@ class Geo:
 
     def compute_routes(self, request):
         """Routes (Google's Routes API, computeRoutes). request: {origin: [x, y], destination,
-        intermediates, travelMode (DRIVE, WALK, TRANSIT), transitPreferences: {allowedTravelModes: [BUS,
-        RAIL, SUBWAY, TRAIN, FERRY]}, routeModifiers: {avoidFerries}, departureTime (ms or ISO 8601;
+        intermediates, travelMode (DRIVE, WALK, TRANSIT, MULTIMODAL), transitPreferences: {allowedTravelModes: [BUS,
+        RAIL, SUBWAY, TRAIN, FERRY]}, routeModifiers: {avoidFerries, allowBoat, allowBicycle, allowHelicopter, allowPlane}, departureTime (ms or ISO 8601;
         default now), timeType (real, game)}. Returns {routes: [{legs: [{steps, ...}], distanceMeters,
         duration, polyline, viewport, startTime, endTime, timeType}], status}. Needs routing."""
         if not self.router:
             raise RuntimeError("gtageolib: load with routing=True to compute routes")
         R = self.router
         mode = request.get("travelMode", "DRIVE").upper()
-        allowed = set((request.get("transitPreferences") or {}).get("allowedTravelModes")
-                      or ["BUS", "RAIL", "SUBWAY", "TRAIN", "FERRY"])
-        avoid_ferries = (request.get("routeModifiers") or {}).get("avoidFerries")
-        modes = {"car": mode == "DRIVE", "ferry": not avoid_ferries and (mode != "TRANSIT" or "FERRY" in allowed)}
-        if mode == "TRANSIT":
+        allowed_values = (request.get("transitPreferences") or {}).get("allowedTravelModes")
+        allowed = set(["BUS", "RAIL", "SUBWAY", "TRAIN", "FERRY"] if allowed_values is None else allowed_values)
+        modifiers = request.get("routeModifiers") or {}
+        avoid_ferries = modifiers.get("avoidFerries")
+        multimodal = mode == "MULTIMODAL"
+        transit = mode == "TRANSIT" or multimodal
+        modes = {"car": mode == "DRIVE" or multimodal, "compareWalking": multimodal,
+                 "ferry": not avoid_ferries and (not transit or "FERRY" in allowed)}
+        if modifiers.get("allowBoat") is True:
+            modes["boat"] = R.shipping_grid()
+        modes["bicycle"] = modifiers.get("allowBicycle") is True
+        modes["helicopter"] = modifiers.get("allowHelicopter") is True
+        modes["plane"] = modifiers.get("allowPlane") is True
+        if transit:
             modes["bus"] = "BUS" in allowed
             modes["train"] = "RAIL" in allowed or "TRAIN" in allowed
             modes["metro"] = "RAIL" in allowed or "SUBWAY" in allowed
+        game_request = request.get("gameClock")
+        game_date = None
+        if game_request is not None:
+            if not isinstance(game_request, dict):
+                raise ValueError("gtageolib: gameClock must be an object")
+            game_date = next((day for day in (self.game_clock or {}).get("days", ())
+                              if day["id"] == game_request.get("date")), None)
+            game_start = game_request.get("minute")
+            if game_date is None or not isinstance(game_start, (int, float)) or not math.isfinite(game_start) or game_start < 0:
+                raise ValueError("gtageolib: gameClock needs a supported date and a nonnegative minute")
+            game_minute = game_start
         game = request.get("timeType") == "game"
         k = GAME_MS_PER_REAL_SECOND / 1000 if game else 1   # seconds shown per real second
         t0 = parse_time(request.get("departureTime"))
@@ -1063,9 +1092,19 @@ class Geo:
 
         stops = [request["origin"], *request.get("intermediates", []), request["destination"]]
         elapsed, legs = 0.0, []
+        vehicle_start = None
+        if R.vehicles and (modes.get("bus") or modes.get("train") or modes.get("metro")):
+            local = datetime.fromtimestamp(t0 / 1000, ZONE)
+            modes["vehicleDate"] = game_date["id"] if game_date else "02-07"
+            minute = game_start if game_date else local.hour * 60 + local.minute + local.second / 60
+            vehicle_start = R.vehicle_clock(modes["vehicleDate"], minute)
         for a, b in zip(stops, stops[1:]):
-            raw = R.leg(a, b, modes, t0 + elapsed * GAME_MS_PER_REAL_SECOND)
-            if not raw:
+            same_point = a[0] == b[0] and a[1] == b[1]
+            offset = (game_minute - game_start) * 60000 if game_date else elapsed * GAME_MS_PER_REAL_SECOND
+            if vehicle_start is not None:
+                modes["vehicleElapsed"] = vehicle_start + elapsed
+            raw = [] if same_point else R.leg(a, b, modes, t0 + offset)
+            if not same_point and not raw:
                 return {"routes": [], "status": "ZERO_RESULTS"}
             steps, start = [], elapsed
             for s in raw:
@@ -1074,8 +1113,17 @@ class Geo:
                         "polyline": {"points": [xy(p) for p in s["points"]]}, "startLocation": xy(s["points"][0]),
                         "endLocation": xy(s["points"][-1]), "travelMode": TRAVEL_MODE.get(s["mode"], s["mode"].upper()),
                         "startTime": clock(elapsed), "endTime": clock(elapsed + s["seconds"])}
+                if game_date:
+                    wait_start = game_minute
+                    if s.get("wait"):
+                        game_minute = advance_game_clock(game_date, game_minute, s["wait"], s["points"][0][1])
+                    start_minute = game_minute
+                    game_minute = game_clock_along(game_date, game_minute, s["seconds"], s["points"])
+                    step["gameClock"] = {"waitStartMinute": wait_start, "startMinute": start_minute, "endMinute": game_minute}
+                if s.get("flight"):
+                    step["aviationDetails"] = s["flight"]
                 if s.get("name") and not s.get("line"):
-                    step["streetName"] = s["name"]
+                    step["waterBodyName" if s["mode"] == "boat" else "streetName"] = s["name"]
                 if s.get("line"):
                     ferry = s["mode"] == "ferry"
                     origin = s["line"]["terminals"][0]["name"] if ferry else s["from_call"].get("station") or s["from_call"].get("name") or ""
@@ -1092,6 +1140,8 @@ class Geo:
                 elapsed += s["seconds"]
                 steps.append(step)
             points = [p for j, s in enumerate(steps) for p in (s["polyline"]["points"][1:] if j else s["polyline"]["points"])]
+            if not points:
+                points = [xy(a)]
             legs.append({"steps": steps, "distanceMeters": sum(s["distanceMeters"] for s in steps),
                          "duration": duration((elapsed - start) * k), "startLocation": xy(a), "endLocation": xy(b),
                          "startTime": clock(start), "endTime": clock(elapsed), "polyline": {"points": points}})
@@ -1100,7 +1150,9 @@ class Geo:
         return {"routes": [{
             "legs": legs, "distanceMeters": sum(leg["distanceMeters"] for leg in legs), "duration": duration(elapsed * k),
             "polyline": {"points": everything}, "viewport": {"low": [min(xs), min(ys)], "high": [max(xs), max(ys)]},
-            "startTime": clock(0), "endTime": clock(elapsed), "timeType": "game" if game else "real"}], "status": "OK"}
+            "startTime": clock(0), "endTime": clock(elapsed), "timeType": "game" if game else "real",
+            **({"gameClock": {"date": game_date["id"], "startMinute": game_start, "endMinute": game_minute}}
+               if game_date else {})}], "status": "OK"}
 
 
 # ------------------------------------------------------------------------------ static maps
@@ -1195,7 +1247,9 @@ def draw_icon(image, draw, images, icon, color, x, y):
 # ------------------------------------------------------------------------------ routing
 
 KMH_PER_MPH = 1.609344
-SPEED = {"default": 20 * KMH_PER_MPH, "walk": 4 * KMH_PER_MPH, "swim": 2 * KMH_PER_MPH}
+SPEED = {"default": 25 * KMH_PER_MPH, "walk": 5 * KMH_PER_MPH, "swim": 2.5 * KMH_PER_MPH,
+         "boat": 25 * KMH_PER_MPH, "boat_lane": 50 * KMH_PER_MPH,
+         "bicycle": 10 * KMH_PER_MPH, "bike_lane": 20 * KMH_PER_MPH}
 GAME_MS_PER_REAL_SECOND = 1000 * 60 / 5         # the game clock runs 12 times faster
 ROUTE_SKIP = {"train_track", "bike_lane"}
 NEIGHBORS = [(-1, -1, math.sqrt(2)), (0, -1, 1), (1, -1, math.sqrt(2)), (-1, 0, 1), (1, 0, 1),
@@ -1204,6 +1258,38 @@ WATER, LAND, BUILDING = 0, 1, 2
 TRAVEL_MODE = {"drive": "DRIVE", "walk": "WALK", "swim": "SWIM", "bus": "TRANSIT", "train": "TRANSIT",
                "metro": "TRANSIT", "ferry": "TRANSIT"}
 VEHICLE = {"bus": "BUS", "train": "RAIL", "metro": "SUBWAY", "ferry": "FERRY"}
+
+
+def advance_game_clock(day, minute, seconds, y):
+    """Advance the clock without changing the fixed seasonal date at midnight."""
+    rates = day["north"] if "north" in day and y >= day["boundaryY"] else day["south"]
+    ms = seconds * 1000
+    while ms > 0:
+        whole = math.floor(minute)
+        rate = rates[whole % 1440]
+        remaining = rate * (whole + 1 - minute)
+        if ms < remaining:
+            return minute + ms / rate
+        ms -= remaining
+        minute = whole + 1
+    return minute
+
+
+def game_clock_along(day, minute, seconds, points):
+    lengths = [dist(a, b) for a, b in zip(points, points[1:])]
+    total = sum(lengths)
+    if not total:
+        return advance_game_clock(day, minute, seconds, points[0][1])
+    for start, end, length in zip(points, points[1:], lengths):
+        a, b = start[1], end[1]
+        elapsed = seconds * length / total
+        if "north" in day and min(a, b) < day["boundaryY"] < max(a, b):
+            crossing = (day["boundaryY"] - a) / (b - a)
+            minute = advance_game_clock(day, minute, elapsed * crossing, a)
+            minute = advance_game_clock(day, minute, elapsed * (1 - crossing), b)
+        else:
+            minute = advance_game_clock(day, minute, elapsed, (a + b) / 2)
+    return minute
 
 
 def dist(a, b):
@@ -1244,19 +1330,44 @@ def zone_ms(day, minutes):
     return wall.replace(tzinfo=ZONE).timestamp() * 1000
 
 
-def add_step(steps, mode, name, meters, seconds, start, end, points=None):
+def is_maneuver(a, b, c):
+    if dist(a, b) < 2 or dist(b, c) < 2:
+        return False
+    east, north = b[0] - a[0], b[1] - a[1]
+    next_east, next_north = c[0] - b[0], c[1] - b[1]
+    dot = east * next_east + north * next_north
+    cross = east * next_north - north * next_east
+    return abs(math.atan2(cross, dot)) >= math.pi / 4
+
+
+def add_step(steps, mode, name, meters, seconds, start, end, points=None, maneuver=False):
     """Append a step, merging it into the previous one if mode and name are the same."""
     if meters < 0.01:
         return
+    if mode == "boat_lane":
+        mode = "boat"
     prior = steps[-1] if steps else None
-    if prior and not prior.get("separate") and not prior.get("line") and prior["mode"] == mode and prior["name"] == name:
+    if not maneuver and prior and not prior.get("separate") and not prior.get("line") and prior["mode"] == mode and prior["name"] == name:
         prior["meters"] += meters
         prior["seconds"] += seconds
         prior["end"] = end
         prior["points"] += points[1:] if points else [end]
         return
     steps.append({"mode": mode, "name": name, "meters": meters, "seconds": seconds, "start": start, "end": end,
-                  "points": list(points) if points else [start, end]})
+                  "points": list(points) if points else [start, end], "maneuver": maneuver})
+
+
+def boat_transfer_seconds(start, end, boat):
+    """Allow time to launch or land so a route avoids repeated switches at narrow shorelines."""
+    return 20 if boat is not None and (start == "walk") != (end == "walk") else 0
+
+
+def route_seconds(steps):
+    return sum(s["seconds"] + (s.get("wait") or 0) for s in steps)
+
+
+class NoSurfaceRoute(RuntimeError):
+    pass
 
 
 class Router:
@@ -1265,13 +1376,20 @@ class Router:
     buildings blocked except the one the start or the end point is in). Costs are real seconds; the clock
     (departure, schedules) is game time in ms."""
 
-    def __init__(self, geo, routes, schedules, terrain, grid):
+    def __init__(self, geo, routes, schedules, terrain, grid, aviation=None, vehicles=None):
+        self.vehicles = vehicles
+        self.vehicle_clocks = {}
+        self.aviation = aviation
         self.geo = geo
         self.grid = {"cells": terrain, "w": grid["size"][0], "h": grid["size"][1], "x0": grid["origin"][0],
                      "y0": grid["origin"][1], "size": grid["spacing"]}
         R = routes["roads"]
         self.nodes = [[n[0], n[1], n[2]] for n in R["nodes"]]
         self.names = routes["names"]
+        flags = routes["node_flags"]
+        water_bit = 1 << flags.index("PNF_WaterNode") if "PNF_WaterNode" in flags else 0
+        self.water_links, self.shipping_cells = [], None
+        self.boat_graph = None
         ramp_bits = 0
         for flag in ("PNF_HighwayExitRoad", "PNF_HighwaySlipRoad"):
             if flag in routes["node_flags"]:
@@ -1280,17 +1398,33 @@ class Router:
         # edges: a, b, class, oneway (0 both, 1 a->b, 2 b->a), km/h, name index, ramp
         # oneway is for routing: 0 also on one-way roads that the game's GPS may use both ways
         gps_both_ways = set(R.get("gps_both_ways", ()))
+        self.pavement = routes.get("pavement")
+        bike_bit = 1 << flags.index("PNF_HasBikeLane") if "PNF_HasBikeLane" in flags else 0
+        blocked_bits = sum(1 << flags.index(flag) for flag in (
+            "PNF_IsInInterior", "PNF_Elevated", "PNF_DrawBridge", "PNF_Bridge", "PNF_LowBridge", "PNF_InTunnel"
+        ) if flag in flags)
+        bike_edges = []
+        self.terrain_access_blocked = [bool(n[3] & blocked_bits) for n in R["nodes"]]
+        self.bikeways = {"nodes": self.nodes[:], "edges": bike_edges, "blocked": self.terrain_access_blocked}
         self.edges = []
         for way, (ids, cls, name, mph, forward, backward, *_) in enumerate(R["ways"]):
             c = routes["classes"][cls]
-            if c in ROUTE_SKIP:
+            if c == "train_track":
                 continue
-            oneway = 1 if forward > 0 and backward == 0 else 2 if backward > 0 and forward == 0 else 0
-            if way in gps_both_ways:
-                oneway = 0
+            signed = 1 if forward > 0 and backward == 0 else 2 if backward > 0 and forward == 0 else 0
+            oneway = 0 if way in gps_both_ways else signed
             kmh = mph * KMH_PER_MPH if mph > 0 else SPEED["default"]
             for a, b in zip(ids, ids[1:]):
-                self.edges.append((a, b, c, oneway, kmh, name, ramp[a] and ramp[b]))
+                shared = R["nodes"][a][3] & R["nodes"][b][3]
+                if (c == "bike_lane" or shared & bike_bit) and not shared & water_bit:
+                    speed = min(SPEED["bike_lane"], mph * KMH_PER_MPH) if mph > 0 else SPEED["bike_lane"]
+                    bike_edges.append((a, b, speed, self.names[name], 0 if c == "bike_lane" else signed))
+                if c in ROUTE_SKIP:
+                    continue
+                if shared & water_bit:
+                    self.water_links.append((a, b, oneway, name))
+                else:
+                    self.edges.append((a, b, c, oneway, kmh, name, ramp[a] and ramp[b]))
         self.buckets = {}
         for i, p in enumerate(self.nodes):
             self.buckets.setdefault((math.floor(p[0] / 10), math.floor(p[1] / 10)), []).append(i)
@@ -1321,7 +1455,7 @@ class Router:
             return p[2]
         return max(0, self.geo.elevation_at(p[0], p[1]) or 0)
 
-    def walk_seconds(self, a, b, horizontal=None):
+    def walk_seconds(self, a, b, horizontal=None, base_speed=SPEED["walk"]):
         """Slope-dependent walking: uphill slower, downhill a little slower (as Leonida)."""
         horizontal = dist(a, b) if horizontal is None else horizontal
         if horizontal < 0.01:
@@ -1329,12 +1463,12 @@ class Router:
         dz = self.elevation(b) - self.elevation(a)
         angle = math.atan2(abs(dz), horizontal)
         penalty = 1 if dz > 0 else 0.5 if dz < 0 else 0
-        speed = SPEED["walk"] * max(0, 1 - penalty * angle / (math.pi / 2))
+        speed = base_speed * max(0, 1 - penalty * angle / (math.pi / 2))
         return math.inf if speed < 0.001 else seconds_for(math.hypot(horizontal, dz), speed)
 
     def mode_seconds(self, mode, a, b, meters=None):
-        if mode == "walk":
-            return self.walk_seconds(a, b, meters)
+        if mode in ("walk", "bicycle"):
+            return self.walk_seconds(a, b, meters, SPEED[mode])
         return seconds_for(dist(a, b) if meters is None else meters, SPEED[mode])
 
     # ------------------------------------------------------------------------ graphs
@@ -1360,9 +1494,17 @@ class Router:
                 links[t["road"]].append((t["dock"], -1, s, {"kind": "ferry-access", "meters": m}))
                 links[t["dock"]].append((t["road"], -1, s, {"kind": "ferry-access", "meters": m}))
             a, b = (t["dock"] for t in f["terminals"])
-            s = seconds_for(f["meters"], f["speed_kmh"])
-            links[a].append((b, -1, s, {"kind": "ferry", "ferry": f, "meters": f["meters"], "points": f["points"]}))
-            links[b].append((a, -1, s, {"kind": "ferry", "ferry": f, "meters": f["meters"], "points": f["points"][::-1]}))
+            crossings = f.get("crossings")
+            if crossings is None:
+                seconds = seconds_for(f["meters"], f["speed_kmh"])
+                crossings = [{"points": f["points"], "seconds": seconds},
+                             {"points": f["points"][::-1], "seconds": seconds}]
+            for i, (start, end) in enumerate(((a, b), (b, a))):
+                points, seconds = crossings[i]["points"], crossings[i]["seconds"]
+                meters = sum(dist(p, q) for p, q in zip(points, points[1:]))
+                ferry = {**f, "terminals": f["terminals"][::-1]} if i else f
+                links[start].append((end, -1, seconds, {"kind": "ferry", "ferry": ferry,
+                                                       "meters": meters, "points": points}))
 
     def build_drive(self, no_gps):
         links = [[] for _ in self.nodes]
@@ -1391,25 +1533,44 @@ class Router:
         return links
 
     def add_transit(self, links):
-        for line in self.schedules["lines"]:
+        for line_index, line in enumerate(self.schedules["lines"]):
             run = {**line, "mode": "metro" if line["metro"] else line["mode"]}
-            factor = (0.75 if run["overland"] else 0.5) if run["mode"] == "bus" else 1
+            factor = (0.75 if run["overland"] else 0.5) if "service" not in run and run["mode"] == "bus" else 1
             stop = [self.node_at(c["stop"]) for c in run["calls"]]
             platform = [self.node_at(c["platform"]) if c["platform"] else stop[i] for i, c in enumerate(run["calls"])]
             if -1 in stop or -1 in platform:
                 raise RuntimeError(f"gtageolib: a stop of {run['name']} is off the road graph")
             first = len(links)
-            for _ in run["calls"]:
-                links.append([])
-                self.nodes.append(None)                # on board: a node without a place
             n = len(run["calls"])
+            dwell = run.get("dwell_seconds", 0)
+            departure_offset = n if dwell else 0
+            model = self.vehicles["lines"].get(str(line_index)) if self.vehicles else None
+            if model and (model["name"] != run["name"] or len(model["departureOffsets"]) != n
+                          or dist(model["firstStop"], run["calls"][0]["platform"] or run["calls"][0]["stop"]) > 0.01):
+                raise RuntimeError(f"gtageolib: transit vehicle data does not match the stops of {run['name']}")
+            if not model:
+                for _ in range(n + departure_offset):
+                    links.append([])
+                    self.nodes.append(None)            # legacy on-board node without a place
             for i, call in enumerate(run["calls"]):
-                on_board, nxt = first + i, (i + 1) % n
-                links[platform[i]].append((on_board, -1, 0, {"run": run, "kind": "board"}))
-                links[on_board].append((platform[i], -1, 0, {"run": run, "kind": "alight"}))
-                links[on_board].append((first + nxt, -1, call["ride"]["seconds"] / factor,
-                                        {"run": run, "kind": "ride", "call": call, "next": run["calls"][nxt],
-                                         "from": platform[i], "to": platform[nxt]}))
+                arrival, nxt = first + i, (i + 1) % n
+                departure = arrival + departure_offset
+                if model:
+                    board = {"model": model, "stop": i}
+                    for offset in range(1, n):
+                        target = (i + offset) % n
+                        ride = (model["departureOffsets"][target] - model["departureOffsets"][i] - dwell
+                                + (model["lapSeconds"] if target < i else 0))
+                        links[platform[i]].append((platform[target], -1, ride,
+                            {"kind": "scheduledRide", "run": run, "board": board, "platform": platform, "arrival": target}))
+                else:
+                    links[platform[i]].append((departure, -1, 0, {"run": run, "kind": "board"}))
+                    links[arrival].append((platform[i], -1, 0, {"run": run, "kind": "alight"}))
+                    if dwell:
+                        links[arrival].append((departure, -1, dwell, {"run": run, "kind": "dwell"}))
+                    links[departure].append((first + nxt, -1, call["ride"]["seconds"] / factor,
+                                            {"run": run, "kind": "ride", "call": call, "next": run["calls"][nxt],
+                                             "from": platform[i], "to": platform[nxt]}))
                 if call["platform"] and stop[i] != platform[i]:
                     za, zb = call.get("access_z") or (None, None)
                     a = [*self.nodes[stop[i]][:2], za]
@@ -1417,6 +1578,59 @@ class Router:
                     access = {"run": run, "kind": "access", "meters": call.get("access_m")}
                     links[stop[i]].append((platform[i], -1, self.walk_seconds(a, b), access))
                     links[platform[i]].append((stop[i], -1, self.walk_seconds(b, a), access))
+
+    def vehicle_clock(self, date, minute):
+        """Real seconds since the selected day's reproducible 10 AM initialization."""
+        if not self.vehicles:
+            return None
+        clock = self.vehicle_clocks.get(date)
+        if clock is None:
+            profile = next(day for day in self.geo.game_clock["days"] if day["id"] == date)
+            rates = profile["north"] if "north" in profile and profile["boundaryY"] <= 0 else profile["south"]
+            anchor = self.vehicles["startMinute"]
+            clock = [0]
+            for i in range(len(rates)):
+                clock.append(clock[-1] + rates[(anchor + i) % len(rates)])
+            self.vehicle_clocks[date] = clock
+        elapsed = minute - self.vehicles["startMinute"]
+        if elapsed < 0:
+            elapsed += 1440
+        whole = math.floor(elapsed)
+        day, index = divmod(whole, 1440)
+        return (day * clock[1440] + clock[index] + (elapsed - whole) * (clock[index + 1] - clock[index])) / 1000
+
+    def scheduled_departures(self, board, date, now):
+        model, stop = board["model"], board["stop"]
+        lap, at_stop = model["lapSeconds"], model["departureOffsets"][stop]
+        candidates = []
+        for appears, retires, phase in model["lives"][date]:
+            if retires < now:
+                continue
+            first = max(now, appears)
+            cycle = math.ceil((first + phase - at_stop - 1e-8) / lap)
+            departure = at_stop + cycle * lap - phase
+            if departure <= retires:
+                candidates.append((departure, retires))
+        return sorted(candidates)
+
+    def scheduled_ride_step(self, arc, seconds):
+        _, _, ride, tr = arc
+        run, platform, origin, arrival = tr["run"], tr["platform"], tr["board"]["stop"], tr["arrival"]
+        count = len(run["calls"])
+        points, calls, meters = [self.nodes[platform[origin]][:2]], [], 0
+        stop = origin
+        while stop != arrival:
+            nxt = (stop + 1) % count
+            call = run["calls"][nxt]
+            end = self.nodes[platform[nxt]][:2]
+            points.extend([*run["calls"][stop]["ride"]["points"], end])
+            calls.append({"name": call.get("station") or call.get("name") or "", "location": xy(end)})
+            meters += run["calls"][stop]["ride"]["meters"]
+            stop = nxt
+        return {"mode": run["mode"], "name": run["name"], "line": run, "stops": len(calls),
+                "meters": meters, "seconds": ride, "wait": max(0, seconds - ride), "start": points[0],
+                "end": points[-1], "points": points, "from_call": run["calls"][origin],
+                "to_call": run["calls"][arrival], "calls": calls}
 
     def boarding_wait(self, run, clock_ms):
         """Real seconds to wait for a line at a game time (ms): half a headway, from the service hours."""
@@ -1433,6 +1647,13 @@ class Router:
         earliest = math.inf
         for k in range(2):
             day = today + timedelta(days=k)
+            if "service" in run:
+                for start, end, vehicles, headway, *_ in run["service"]:
+                    if not vehicles or clock_ms >= zone_ms(day, end * 60):
+                        continue
+                    boarding = max(clock_ms, zone_ms(day, start * 60)) + headway / 2 * GAME_MS_PER_REAL_SECOND
+                    earliest = min(earliest, boarding)
+                continue
             weekend = day.weekday() >= 5
             periods = list(S["weekend"] if weekend else S["weekday"])
             if not metro:
@@ -1447,7 +1668,7 @@ class Router:
                     earliest = min(earliest, boarding)
         return (earliest - clock_ms) / GAME_MS_PER_REAL_SECOND
 
-    def shortest_path(self, start, end, links, modes, departure):
+    def shortest_path(self, start, end, links, modes, departure, access_seconds=0):
         cost = {start: 0.0}
         prev = {}
         queue = [(0.0, start)]
@@ -1457,18 +1678,31 @@ class Router:
                 continue
             if node == end:
                 break
+            boards = None
             for arc in links[node]:
                 nxt, _, s, tr = arc
                 if tr and "run" in tr and not modes.get(tr["run"]["mode"]):
                     continue
                 if tr and tr["kind"] in ("ferry", "ferry-access") and not modes.get("ferry"):
                     continue
+                if c + s >= cost.get(nxt, math.inf):
+                    continue
                 wait = 0
                 if tr and tr["kind"] == "board":
                     wait = self.boarding_wait(tr["run"], departure + c * GAME_MS_PER_REAL_SECOND)
-                elif tr and tr["kind"] == "ferry":
-                    wait = self.boarding_wait({"mode": "ferry", "name": "", "overland": True},
-                                              departure + c * GAME_MS_PER_REAL_SECOND)
+                if tr and tr["kind"] == "scheduledRide":
+                    if modes.get("vehicleElapsed") is None:
+                        continue
+                    now = modes["vehicleElapsed"] + access_seconds + c
+                    if boards is None:
+                        boards = {}
+                    key = id(tr["board"])
+                    if key not in boards:
+                        boards[key] = self.scheduled_departures(tr["board"], modes["vehicleDate"], now)
+                    vehicle = next(((leaves, retires) for leaves, retires in boards[key] if leaves + s <= retires + 1e-8), None)
+                    if vehicle is None:
+                        continue
+                    wait = max(0, vehicle[0] - now)
                 candidate = c + s + wait
                 if candidate >= cost.get(nxt, math.inf):
                     continue
@@ -1486,7 +1720,7 @@ class Router:
             current = node
         return {"nodes": nodes[::-1], "arcs": arcs[::-1], "seconds": cost[end]}
 
-    def build_goals(self, links):
+    def build_goals(self, links, land_access=True):
         """The largest strongly connected component (Kosaraju), by grid cell: where paths across open
         ground may join the network."""
         n = min(len(self.nodes), len(links))
@@ -1532,6 +1766,8 @@ class Router:
         for node in largest:
             if node in docks or self.nodes[node] is None:
                 continue
+            if land_access and node < len(self.terrain_access_blocked) and self.terrain_access_blocked[node]:
+                continue
             goals.setdefault(self.cell_for(self.nodes[node]), []).append(node)
         return goals
 
@@ -1548,8 +1784,41 @@ class Router:
         r, c = divmod(cell, G["w"])
         return [G["x0"] + (c + 0.5) * G["size"], G["y0"] - (r + 0.5) * G["size"]]
 
-    def cell_mode(self, cell):
-        return "swim" if self.grid["cells"][cell] == WATER else "walk"
+    def shipping_grid(self):
+        if self.shipping_cells is None:
+            G = self.grid
+            self.shipping_cells = bytearray(len(G["cells"]))
+            for a, b, _, _ in self.water_links:
+                p, q = self.nodes[a], self.nodes[b]
+                count = max(1, math.ceil(2 * dist(p, q) / G["size"]))
+                for i in range(count + 1):
+                    x, y = (p[k] + (q[k] - p[k]) * i / count for k in (0, 1))
+                    if G["x0"] <= x < G["x0"] + G["w"] * G["size"] and G["y0"] - G["h"] * G["size"] < y <= G["y0"]:
+                        cell = self.cell_for((x, y))
+                        if G["cells"][cell] == WATER:
+                            self.shipping_cells[cell] = 1
+        return self.shipping_cells
+
+    def boat_network(self):
+        if self.boat_graph is None:
+            links = [[] for _ in self.nodes]
+            for a, b, oneway, name in self.water_links:
+                seconds = seconds_for(dist(self.nodes[a], self.nodes[b]), SPEED["boat_lane"])
+                if oneway != 2:
+                    links[a].append((b, name, seconds, None))
+                if oneway != 1:
+                    links[b].append((a, name, seconds, None))
+            goals = {cell: nodes for cell, nodes in self.build_goals(links, land_access=False).items()
+                     if self.grid["cells"][cell] == WATER}
+            self.boat_graph = links, goals
+        return self.boat_graph
+
+    def cell_mode(self, cell, boat):
+        if self.grid["cells"][cell] != WATER:
+            return "walk"
+        if boat is None:
+            return "swim"
+        return "boat_lane" if boat[cell] else "boat"
 
     def neighbors(self, cell, open_buildings):
         G = self.grid
@@ -1581,28 +1850,30 @@ class Router:
                             stack.append(nxt)
         return opened
 
-    def edge_seconds(self, a, b, meters):
-        pa, pb, ma, mb = self.center(a), self.center(b), self.cell_mode(a), self.cell_mode(b)
+    def edge_seconds(self, a, b, meters, boat):
+        pa, pb, ma, mb = self.center(a), self.center(b), self.cell_mode(a, boat), self.cell_mode(b, boat)
         if ma == mb:
             return self.mode_seconds(ma, pa, pb, meters)
         mid = [(pa[0] + pb[0]) / 2, (pa[1] + pb[1]) / 2]
-        return self.mode_seconds(ma, pa, mid, meters / 2) + self.mode_seconds(mb, mid, pb, meters / 2)
+        return (self.mode_seconds(ma, pa, mid, meters / 2) + self.mode_seconds(mb, mid, pb, meters / 2)
+                + boat_transfer_seconds(ma, mb, boat))
 
-    def cell_steps(self, steps, cells, start, end):
-        """Steps along grid cells, switching between walking and swimming at cell borders."""
+    def cell_steps(self, steps, cells, start, end, boat):
+        """Steps along grid cells, switching between land and water modes at cell borders."""
         prior, prior_cell = start, cells[0]
         for cell in cells:
             p = self.center(cell)
             m = dist(prior, p)
-            ma, mb = self.cell_mode(prior_cell), self.cell_mode(cell)
+            ma, mb = self.cell_mode(prior_cell, boat), self.cell_mode(cell, boat)
             if ma == mb:
                 add_step(steps, ma, "", m, self.mode_seconds(ma, prior, p, m), prior, p)
             else:
                 mid = [(prior[0] + p[0]) / 2, (prior[1] + p[1]) / 2]
                 add_step(steps, ma, "", m / 2, self.mode_seconds(ma, prior, mid, m / 2), prior, mid)
-                add_step(steps, mb, "", m / 2, self.mode_seconds(mb, mid, p, m / 2), mid, p)
+                seconds = self.mode_seconds(mb, mid, p, m / 2) + boat_transfer_seconds(ma, mb, boat)
+                add_step(steps, mb, "", m / 2, seconds, mid, p)
             prior, prior_cell = p, cell
-        mode = self.cell_mode(cells[-1])
+        mode = self.cell_mode(cells[-1], boat)
         m = dist(prior, end)
         add_step(steps, mode, "", m, self.mode_seconds(mode, prior, end, m), prior, end)
 
@@ -1625,12 +1896,12 @@ class Router:
         footprint = self.open_buildings(next(iter(walls)))
         return footprint if walls <= footprint else None
 
-    def connector(self, point, goals, open_buildings, retry_enclosed=True):
+    def connector(self, point, goals, open_buildings, boat, retry_enclosed=True, water_access=False, limit=math.inf):
         """From a point across open ground to the network node that is quickest to reach."""
         start = self.cell_for(point)               # in water it swims (Leonida jumped to the nearest land)
         cost, prev, closed = {start: 0.0}, {}, set()
         queue = [(0.0, start)]
-        goal_cell, goal_node, goal_cost = -1, -1, math.inf
+        goal_cell, goal_node, goal_cost = -1, -1, limit
         while queue:
             c, cell = heapq.heappop(queue)
             if cell in closed or c != cost[cell]:
@@ -1638,15 +1909,16 @@ class Router:
             if c >= goal_cost:
                 break
             closed.add(cell)
-            center, mode = self.center(cell), self.cell_mode(cell)
+            center, mode = self.center(cell), self.cell_mode(cell, boat)
             for node in goals.get(cell, ()):
                 candidate = c + self.mode_seconds(mode, center, self.nodes[node])
                 if candidate < goal_cost:
                     goal_cost, goal_cell, goal_node = candidate, cell, node
+            on_water = water_access and self.grid["cells"][cell] == WATER
             for nxt, meters, _, _ in self.neighbors(cell, open_buildings):
-                if nxt in closed:
+                if nxt in closed or (on_water and self.grid["cells"][nxt] != WATER):
                     continue
-                candidate = c + self.edge_seconds(cell, nxt, meters)
+                candidate = c + self.edge_seconds(cell, nxt, meters, boat)
                 if candidate < cost.get(nxt, math.inf):
                     cost[nxt], prev[nxt] = candidate, cell
                     heapq.heappush(queue, (candidate, nxt))
@@ -1654,25 +1926,27 @@ class Router:
             if retry_enclosed and goals and self.grid["cells"][start] == LAND:
                 footprint = self.enclosing_building(closed, open_buildings)
                 if footprint:
-                    return self.connector(point, goals, open_buildings | footprint, retry_enclosed=False)
-            raise RuntimeError("gtageolib: no road can be reached from this place")
+                    return self.connector(point, goals, open_buildings | footprint, boat, False, water_access, limit)
+            if boat is not None:
+                return None
+            raise NoSurfaceRoute("gtageolib: no road can be reached from this place")
         cells = [goal_cell]
         while cells[-1] != start:
             cells.append(prev[cells[-1]])
         cells.reverse()
         steps = []
         first = self.center(start)
-        mode, m = self.cell_mode(start), dist(point, first)
+        mode, m = self.cell_mode(start, boat), dist(point, first)
         add_step(steps, mode, "", m, self.mode_seconds(mode, point, first, m), point, first)
-        self.cell_steps(steps, cells, first, self.nodes[goal_node])
+        self.cell_steps(steps, cells, first, self.nodes[goal_node], boat)
         return {"node": goal_node, "steps": steps, "open": open_buildings}
 
-    def direct_path(self, a, b, open_buildings):
+    def direct_path(self, a, b, open_buildings, boat, optional=False):
         """A* across open ground, for places closer to each other than to the network."""
         G = self.grid
         start, goal = self.cell_for(a), self.cell_for(b)
         gr, gc = divmod(goal, G["w"])
-        per_meter = seconds_for(1, SPEED["walk"])
+        per_meter = seconds_for(1, SPEED["boat_lane"] if boat is not None else SPEED["walk"])
         cost, prev, closed = {start: 0.0}, {}, set()
         queue = [(0.0, start)]
         while queue:
@@ -1686,18 +1960,20 @@ class Router:
             for nxt, meters, nc, nr in self.neighbors(cell, open_buildings):
                 if nxt in closed:
                     continue
-                candidate = c + self.edge_seconds(cell, nxt, meters)
+                candidate = c + self.edge_seconds(cell, nxt, meters, boat)
                 if candidate < cost.get(nxt, math.inf):
                     cost[nxt], prev[nxt] = candidate, cell
                     heapq.heappush(queue, (candidate + math.hypot(nc - gc, nr - gr) * G["size"] * per_meter, nxt))
         if goal not in cost:
-            raise RuntimeError("gtageolib: no path across open ground connects these places")
+            if optional:
+                return None
+            raise NoSurfaceRoute("gtageolib: no path across open ground connects these places")
         cells = [goal]
         while cells[-1] != start:
             cells.append(prev[cells[-1]])
         cells.reverse()
         steps = []
-        self.cell_steps(steps, cells, a, b)
+        self.cell_steps(steps, cells, a, b, boat)
         return steps
 
     # ------------------------------------------------------------------------ legs
@@ -1709,13 +1985,18 @@ class Router:
             self.walk_goals = self.build_goals(self.walk)
         links = self.drive if road_mode == "drive" else self.walk
         goals = self.drive_goals if road_mode == "drive" else self.walk_goals
-        start = self.connector(a, goals, opened)
+        boat = modes.get("boat")
+        start = self.connector(a, goals, opened, boat)
+        if start is None:
+            return None
         if dist(a, b) < sum(s["meters"] for s in start["steps"]):
-            return self.direct_path(a, b, start["open"])
-        end = self.connector(b, goals, opened)
+            return self.direct_path(a, b, start["open"], boat, optional=boat is not None)
+        end = self.connector(b, goals, opened, boat)
+        if end is None:
+            return None
         access_seconds = sum(s["seconds"] for s in start["steps"])
         path = self.shortest_path(start["node"], end["node"], links, modes,
-                                  departure + access_seconds * GAME_MS_PER_REAL_SECOND)
+                                  departure + access_seconds * GAME_MS_PER_REAL_SECOND, access_seconds)
         if not path:
             return None
         steps = [{**s, "points": list(s["points"])} for s in start["steps"]]
@@ -1723,7 +2004,9 @@ class Router:
         for i, (arc, seconds) in enumerate(path["arcs"]):
             _, edge, s, tr = arc
             kind = tr["kind"] if tr else None
-            if kind == "ferry":
+            if kind == "scheduledRide":
+                steps.append(self.scheduled_ride_step(arc, seconds))
+            elif kind == "ferry":
                 steps.append({"mode": "ferry", "name": tr["ferry"]["name"], "line": tr["ferry"], "meters": tr["meters"],
                               "seconds": s, "wait": seconds - s, "points": tr["points"], "start": tr["points"][0],
                               "end": tr["points"][-1], "stops": 1})
@@ -1731,6 +2014,8 @@ class Router:
                 wait_before, ride = seconds, None
             elif kind == "alight":
                 pass
+            elif kind == "dwell":
+                ride["seconds"] += seconds
             elif kind == "ride":
                 points = [self.nodes[tr["from"]][:2], *tr["call"]["ride"]["points"], self.nodes[tr["to"]][:2]]
                 if ride is None:
@@ -1754,23 +2039,358 @@ class Router:
                                       "points": [p, q], "separate": True})
                 else:
                     e = self.edges[edge]
-                    add_step(steps, road_mode, self.names[e[5]] if e[5] else "", dist(p, q), seconds, p, q)
+                    previous_edge = path["arcs"][i - 1][0][1] if i else -1
+                    turn = (road_mode == "drive" and not e[5] and previous_edge >= 0
+                            and not self.edges[previous_edge][5] and is_maneuver(self.nodes[path["nodes"][i - 1]], p, q))
+                    add_step(steps, road_mode, self.names[e[5]] if e[5] else "", dist(p, q), seconds, p, q, maneuver=turn)
         for s in reversed(end["steps"]):
             add_step(steps, s["mode"], s["name"], s["meters"], s["seconds"], s["end"], s["start"], s["points"][::-1])
         return steps
 
-    def leg(self, a, b, modes, departure):
-        """Driving, or walking with public transport, whichever is quicker (as Leonida)."""
-        transit = modes.get("bus") or modes.get("train") or modes.get("metro")
+    def boat_leg(self, a, b, boat, limit):
+        links, goals = self.boat_network()
+        if not goals:
+            return None
+        opened = self.open_buildings(self.cell_for(a), self.cell_for(b))
+        start = self.connector(a, goals, opened, boat, water_access=True, limit=limit)
+        if start is None:
+            return None
+        end = self.connector(b, goals, opened, boat, water_access=True, limit=limit - route_seconds(start["steps"]))
+        if end is None:
+            return None
+        path = self.shortest_path(start["node"], end["node"], links, {}, 0)
+        if path is None:
+            return None
+        steps = start["steps"]
+        for i, (arc, _) in enumerate(path["arcs"]):
+            p, q = self.nodes[path["nodes"][i]], self.nodes[path["nodes"][i + 1]]
+            add_step(steps, "boat", self.names[arc[1]], dist(p, q), arc[2], p, q)
+        for step in reversed(end["steps"]):
+            add_step(steps, step["mode"], "", step["meters"], step["seconds"],
+                     step["end"], step["start"], step["points"][::-1])
+        return steps
+
+    def network_leg(self, a, b, modes, departure):
+        """Compare driving with walking and enabled transit on the network."""
         if not modes.get("car"):
-            return (self.road_leg(a, b, "walk", modes, departure)
-                    or self.direct_path(a, b, self.open_buildings(self.cell_for(a), self.cell_for(b))))
+            return self.road_leg(a, b, "walk", modes, departure)
         driving = self.road_leg(a, b, "drive", modes, departure)
-        if transit:
+        if modes.get("bus") or modes.get("train") or modes.get("metro"):
             walking = self.road_leg(a, b, "walk", modes, departure)
-            total = lambda steps: sum(s["seconds"] + (s.get("wait") or 0) for s in steps)
-            if walking and any(s.get("stops") for s in walking) and (not driving or total(walking) < total(driving)):
+            if walking and any(s.get("stops") for s in walking) and (not driving or route_seconds(walking) < route_seconds(driving)):
                 return walking
-        if not driving:
-            raise RuntimeError("gtageolib: no road route connects these places")
         return driving
+
+    def active_network(self, bicycle):
+        key = "bicycle_network" if bicycle else "pavement_network"
+        cached = getattr(self, key, None)
+        if cached is not None:
+            return cached
+        network = self.bikeways if bicycle else self.pavement
+        nodes = network["nodes"]
+        links = [[] for _ in nodes]
+        cells, access = {}, {}
+
+        def link(a, b, speed=0, name=""):
+            p, q = nodes[a], nodes[b]
+            meters = dist(p, q)
+            seconds = seconds_for(meters, speed if bicycle else SPEED["walk"])
+            links[a].append((b, seconds, name))
+
+        if bicycle:
+            for a, b, speed, name, oneway in network["edges"]:
+                if oneway != 2:
+                    link(a, b, speed, name)
+                if oneway != 1:
+                    link(b, a, speed, name)
+        else:
+            for ids in network["ways"]:
+                for a, b in zip(ids, ids[1:]):
+                    link(a, b)
+                    link(b, a)
+
+        blocked = network.get("blocked", ())
+        for index, edges in enumerate(links):
+            if not edges or (blocked and blocked[index]):
+                continue
+            point = nodes[index]
+            cell = self.cell_for(point)
+            if self.grid["cells"][cell] != LAND or abs(point[2] - self.elevation(self.center(cell))) > 5:
+                continue
+            cells.setdefault(cell, []).append(index)
+            access[index] = cell
+        result = (nodes, links, cells, access)
+        setattr(self, key, result)
+        return result
+
+    def active_leg(self, a, b, bicycle, limit):
+        """A* over separate terrain cells and active-travel vertices."""
+        G = self.grid
+        count = len(G["cells"])
+        start, goal = self.cell_for(a), self.cell_for(b)
+        if bicycle and (G["cells"][start] == WATER or G["cells"][goal] == WATER):
+            return None
+        mode = "bicycle" if bicycle else "walk"
+        estimate_speed = SPEED["bike_lane"] if bicycle else SPEED["walk"]
+        if seconds_for(dist(a, b), estimate_speed) >= limit:
+            return None
+
+        nodes, links, cells, access = self.active_network(bicycle)
+        opened = self.open_buildings(start, goal)
+        goal_point = self.center(goal)
+        per_meter = seconds_for(1, estimate_speed)
+
+        def position(index):
+            return self.center(index) if index < count else nodes[index - count]
+
+        def ground_mode(cell):
+            return "swim" if G["cells"][cell] == WATER else mode
+
+        first = self.mode_seconds(ground_mode(start), a, self.center(start))
+        last = self.mode_seconds(ground_mode(goal), goal_point, b)
+        cost, prev, names, closed = {start: first}, {}, {}, set()
+        queue = [(first + dist(self.center(start), goal_point) * per_meter, start)]
+
+        def relax(index, nxt, seconds, name=""):
+            if nxt in closed:
+                return
+            candidate = cost[index] + seconds
+            if candidate >= cost.get(nxt, math.inf):
+                return
+            score = candidate + dist(position(nxt), goal_point) * per_meter + last
+            if score >= limit:
+                return
+            cost[nxt], prev[nxt] = candidate, index
+            if name:
+                names[nxt] = name
+            else:
+                names.pop(nxt, None)
+            heapq.heappush(queue, (score, nxt))
+
+        while queue:
+            _, index = heapq.heappop(queue)
+            if index in closed:
+                continue
+            if index == goal:
+                break
+            closed.add(index)
+            if index >= count:
+                node = index - count
+                for nxt, seconds, name in links[node]:
+                    relax(index, count + nxt, seconds, name)
+                cell = access.get(node)
+                if cell is not None:
+                    relax(index, cell, self.mode_seconds(mode, nodes[node], self.center(cell)))
+                continue
+
+            point = self.center(index)
+            for nxt, meters, _, _ in self.neighbors(index, opened):
+                if nxt in closed or (bicycle and G["cells"][nxt] == WATER):
+                    continue
+                seconds = (self.mode_seconds(mode, point, self.center(nxt), meters) if bicycle
+                           else self.edge_seconds(index, nxt, meters, None))
+                relax(index, nxt, seconds)
+            for node in cells.get(index, ()):
+                relax(index, count + node, self.mode_seconds(mode, point, nodes[node]))
+
+        if goal not in cost:
+            return None
+        chain, steps = [goal], []
+        while chain[-1] != start:
+            chain.append(prev[chain[-1]])
+        chain.reverse()
+        if len(chain) == 1:
+            add_step(steps, ground_mode(start), "", dist(a, b), self.mode_seconds(ground_mode(start), a, b), a, b)
+            return steps
+        add_step(steps, ground_mode(start), "", dist(a, position(start)), first, a, position(start))
+        for i, (source, target) in enumerate(zip(chain, chain[1:]), 1):
+            p, q = position(source), position(target)
+            grid_edge = source < count and target < count
+            if not bicycle and grid_edge and ground_mode(source) != ground_mode(target):
+                mid = [(p[0] + q[0]) / 2, (p[1] + q[1]) / 2]
+                half = dist(p, q) / 2
+                add_step(steps, ground_mode(source), "", half, self.mode_seconds(ground_mode(source), p, mid), p, mid)
+                add_step(steps, ground_mode(target), "", half, self.mode_seconds(ground_mode(target), mid, q), mid, q)
+            else:
+                turn = (i > 1 and chain[i - 2] >= count and source >= count and target >= count
+                        and source not in names and target not in names and is_maneuver(position(chain[i - 2]), p, q))
+                add_step(steps, ground_mode(source) if grid_edge else mode, names.get(target, ""),
+                         dist(p, q), cost[target] - cost[source], p, q, maneuver=turn)
+        add_step(steps, ground_mode(goal), "", dist(goal_point, b), last, goal_point, b)
+        return self.bicycle_instructions(steps) if bicycle else steps
+
+    def bicycle_instructions(self, steps):
+        result = []
+        gap_end, gap_name = 0, ""
+        for i, step in enumerate(steps):
+            if step["name"]:
+                gap_name = ""
+            elif i >= gap_end:
+                gap_end = i + 1
+                while gap_end < len(steps) and not steps[gap_end]["name"]:
+                    gap_end += 1
+                street = steps[i - 1]["name"] if i else ""
+                gap_name = street if (street and gap_end < len(steps) and steps[gap_end]["name"] == street
+                                      and all(self.follows_road(part["points"], street)
+                                              for part in steps[i:gap_end])) else ""
+            name = step["name"] or gap_name
+            add_step(result, step["mode"], name, step["meters"], step["seconds"],
+                     step["start"], step["end"], step["points"], not name and step["maneuver"])
+        return result
+
+    def follows_road(self, points, street):
+        def near(x, y):
+            road = self.geo.nearest_road(x, y, 35)
+            return road is not None and road["short_name"] == street
+
+        for a, b in zip(points, points[1:]):
+            samples = math.ceil(dist(a, b) / 20)
+            for i in range(samples):
+                if not near(a[0] + (b[0] - a[0]) * i / samples, a[1] + (b[1] - a[1]) * i / samples):
+                    return False
+        return near(*points[-1][:2])
+
+    def leg(self, a, b, modes, departure):
+        active_walk = (not modes.get("car") or modes.get("compareWalking")) and self.pavement and self.pavement["nodes"]
+        use_surface = (not active_walk or modes.get("car") or modes.get("bus") or modes.get("train") or modes.get("metro")
+                       or modes.get("ferry") or modes.get("boat") is not None)
+        best = self.try_surface_leg(a, b, modes, departure) if use_surface else None
+        if active_walk and best and not any(step.get("line") or step["mode"] in ("boat", "drive") for step in best):
+            best = None
+        if self.aviation and (modes.get("helicopter") or modes.get("plane")):
+            best = self.air_leg(a, b, modes, departure, best)
+        if modes.get("bicycle"):
+            best = self.active_leg(a, b, True, route_seconds(best) if best is not None else math.inf) or best
+        if active_walk:
+            best = self.active_leg(a, b, False, route_seconds(best) if best is not None else math.inf) or best
+        return best
+
+    def try_surface_leg(self, a, b, modes, departure):
+        if dist(a, b) < 0.01:
+            return []
+        try:
+            return self.surface_leg(a, b, modes, departure)
+        except NoSurfaceRoute:
+            return None
+
+    def air_access(self, place, terminal, modes, departure, outbound):
+        if dist(place, terminal["point"]) < 0.01:
+            return []
+        link = terminal["access"]
+        access = [] if link["meters"] < 0.01 else [{
+            "mode": "walk", "name": "", "meters": link["meters"],
+            "seconds": link["secondsIn" if outbound else "secondsOut"],
+            "points": link["points"][::-1] if outbound else link["points"],
+        }]
+        a, b = (place, link["anchor"]) if outbound else (link["anchor"], place)
+        at = departure if outbound else departure + route_seconds(access) * GAME_MS_PER_REAL_SECOND
+        surface = self.try_surface_leg(a, b, modes, at)
+        if modes.get("bicycle") and dist(a, b) >= 0.01:
+            surface = self.active_leg(a, b, True, route_seconds(surface) if surface is not None else math.inf) or surface
+        if surface is None:
+            return None
+        return surface + access if outbound else access + surface
+
+    def air_leg(self, a, b, modes, departure, best):
+        terminals = self.aviation["terminals"]
+        # Aircraft access is independent of the public-transit timetable.
+        access_modes = {"car": modes.get("car"), "ferry": modes.get("ferry"), "bicycle": modes.get("bicycle")}
+        fast = (100 * KMH_PER_MPH if modes.get("car") else 50 * KMH_PER_MPH if modes.get("ferry")
+                else SPEED["bike_lane"] if modes.get("bicycle") else SPEED["walk"])
+        limit = route_seconds(best) if best is not None else math.inf
+        entries, exits = {}, {}
+
+        def lower_bound(point, terminal, outbound):
+            if dist(point, terminal["point"]) < 0.01:
+                return 0
+            link = terminal["access"]
+            return seconds_for(dist(point, link["anchor"]), fast) + link["secondsIn" if outbound else "secondsOut"]
+
+        groups = {}
+        for identifier, terminal in terminals.items():
+            key = terminal["name"] if terminal["kind"] == "runway" else identifier
+            groups.setdefault(key, []).append(identifier)
+
+        def nearest(point, kind):
+            best, distance = [], math.inf
+            for ids in groups.values():
+                if terminals[ids[0]]["kind"] != kind:
+                    continue
+                center = [sum(terminals[identifier]["point"][i] / len(ids) for identifier in ids)
+                          for i in range(2)]
+                meters = dist(point, center)
+                if meters < distance:
+                    best, distance = ids, meters
+            return set(best)
+
+        selections = {mode: (nearest(a, kind), nearest(b, kind))
+                      for mode, kind in (("helicopter", "helipad"), ("plane", "runway")) if modes.get(mode)}
+        if "helicopter" in selections:
+            starts, ends = selections["helicopter"]
+            flights = [path for path in self.aviation["paths"] if path["mode"] == "helicopter"]
+            if flights and not any(path["from"] in starts and path["to"] in ends for path in flights):
+                # Choose a nearby legal pair before doing any ground routing.
+                closest = min(flights, key=lambda path: dist(a, terminals[path["from"]]["point"])
+                              + dist(b, terminals[path["to"]]["point"]))
+                selections["helicopter"] = ({closest["from"]}, {closest["to"]})
+        candidates = []
+        for path in self.aviation["paths"]:
+            pair = selections.get(path["mode"])
+            if pair and path["from"] in pair[0] and path["to"] in pair[1]:
+                air = route_seconds(path["steps"])
+                bound = lower_bound(a, terminals[path["from"]], True) + air + lower_bound(b, terminals[path["to"]], False)
+                candidates.append((bound, air, path))
+        candidates.sort(key=lambda candidate: candidate[0])
+        for bound, air, path in candidates:
+            if bound >= limit:
+                break
+            start, end = path["from"], path["to"]
+            source, target = terminals[start], terminals[end]
+            if start not in entries:
+                entries[start] = self.air_access(a, source, access_modes, departure, True)
+            entry = entries[start]
+            if entry is None:
+                continue
+            on_arrival = route_seconds(entry) + air
+            if on_arrival + lower_bound(b, target, False) >= limit:
+                continue
+            at = departure + on_arrival * GAME_MS_PER_REAL_SECOND
+            if end not in exits:
+                exits[end] = self.air_access(b, target, access_modes, at, False)
+            exit_steps = exits[end]
+            if exit_steps is None or on_arrival + route_seconds(exit_steps) >= limit:
+                continue
+            steps = []
+            for step in path["steps"]:
+                flight = {field: step[field] for field in ("action", "runway", "heading", "detour") if field in step}
+                flight.update(departurePoint=source["name"], arrivalPoint=target["name"])
+                steps.append({**step, "mode": path["mode"], "name": "", "flight": flight})
+            best = entry + steps + exit_steps
+            limit = route_seconds(best)
+        return best
+
+    def surface_leg(self, a, b, modes, departure):
+        boat = modes.get("boat")
+        cells = (self.cell_for(a), self.cell_for(b))
+        if boat is not None and all(self.grid["cells"][cell] == WATER for cell in cells):
+            # Nearby points in open water need no detour via the shipping network.
+            if dist(a, b) > 512 and all(boat[cell] for cell in cells):
+                crossing = self.boat_leg(a, b, boat, math.inf)
+                if crossing is not None:
+                    return crossing
+            return self.direct_path(a, b, self.open_buildings(*cells), boat)
+        network = self.network_leg(a, b, modes, departure)
+        if boat is None:
+            if network is not None:
+                return network
+            if modes.get("car"):
+                raise NoSurfaceRoute("gtageolib: no road route connects these places")
+            return self.direct_path(a, b, self.open_buildings(*cells), None)
+        limit = route_seconds(network) if network is not None else math.inf
+        # Even a straight crossing at the maximum boat speed could not beat this route.
+        if limit <= seconds_for(dist(a, b), SPEED["boat_lane"]):
+            return network
+        crossing = self.boat_leg(a, b, boat, limit)
+        if crossing and any(s["mode"] == "boat" for s in crossing) and route_seconds(crossing) < limit:
+            return crossing
+        return network if network is not None else self.direct_path(a, b, self.open_buildings(*cells), boat)

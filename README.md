@@ -117,11 +117,41 @@ The ground elevation at a point in meters (bilinear on the 10 m grid), or None.
 
 #### `geo.compute_routes(request)`
 
+With `routeModifiers.allowBoat` enabled, the router can compare a shipping-lane route with the road
+route. It uses the grid to reach the shipping lanes and leave them, and follows a single continuous
+boat leg on the shipping network in between. Boat speed is 25 mph in open water and 50 mph on shipping
+lanes. The slower lane speeds in the game data remain available for later comparison. Named
+shipping edges use the water body covering the greatest length of the edge. Boat steps merge
+consecutive edges with the same name and expose it as `waterBodyName`.
+
 Routes (Google's Routes API, computeRoutes). request: {origin: [x, y], destination,
 intermediates, travelMode (DRIVE, WALK, TRANSIT), transitPreferences: {allowedTravelModes: [BUS,
-RAIL, SUBWAY, TRAIN, FERRY]}, routeModifiers: {avoidFerries}, departureTime (ms or ISO 8601;
+RAIL, SUBWAY, TRAIN, FERRY]}, routeModifiers: {avoidFerries, allowBoat, allowBicycle, allowHelicopter, allowPlane}, departureTime (ms or ISO 8601;
 default now), timeType (real, game)}. Returns {routes: [{legs: [{steps, ...}], distanceMeters,
 duration, polyline, viewport, startTime, endTime, timeType}], status}. Needs routing.
+
+For walking, the router combines the pedestrian graph with off-network travel on the terrain grid.
+Scheduled transit and motor-vehicle access retain their existing connectors.
+With `allowBicycle` enabled, the router also considers cycling. The terrain speed is 10 mph
+with the walking slope penalty. Dedicated bike paths and roads flagged with bike lanes allow up
+to 20 mph, capped by the road speed limit. These steps use `BICYCLE`; named road steps carry
+`streetName`. Bikes can use mapped bridges but cannot cross open water on the terrain grid.
+
+Passenger transit uses compact, precomputed vehicle lifetimes in `data/transit_schedule.json`.
+`make/make_transit_schedule.py` reuses the transit visualization's game-derived route origins,
+lap timings and slot placement. Vehicles start at 10:00 and survivors keep their positions
+through service changes and midnight. The router looks up the next departure at the boarding
+stop and only offers a ride if that vehicle remains active through the alighting stop.
+Supply `gameClock: {date: "MM-DD", minute: 600}` to select a seasonal clock. Simulation
+service changes use the center-of-map clock, as in the video. Requests without `gameClock`
+use February 7 for vehicle timing and the local timetable departure hour. The default omits
+weekday-specific overrides beyond the exported game service periods. Missing simulation
+data falls back to the older timetable estimate.
+
+With `allowHelicopter` or `allowPlane` enabled, routing compares surface travel with air paths
+and their ground access legs. The `HELICOPTER` and `PLANE` steps carry `aviationDetails`
+for flight, takeoff, and landing. Aircraft avoid the configured no-fly polygons. Rooftop pad access
+uses the elevation difference to the ground-network anchor and the normal walking slope penalty.
 
 #### `geo.static_map(center, zoom, size=(640, 640), maptype='roadmap', markers=())`
 

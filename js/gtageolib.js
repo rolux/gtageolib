@@ -273,7 +273,8 @@ inside Leonida; outside: the water body alone (or "International waters").
         // node: files from disk (unless a URL); browsers: fetch, also for "/..." paths
         const node = typeof process !== "undefined" && process.versions && process.versions.node
         if (!node || /^https?:\/\//.test(url)) {
-            const r = await fetch(url)
+            // Revalidate so cached files from different graph releases are not mixed.
+            const r = await fetch(url, {cache: "no-cache"})
             if (!r.ok) throw new Error(`gtageolib: ${url}: ${r.status}`)
             return binary ? new Uint8Array(await r.arrayBuffer()) : r.json()
         }
@@ -303,10 +304,15 @@ inside Leonida; outside: the water body alone (or "International waters").
             options.elevation || options.routing ? fetchData(base, manifest.elevation_10m.file, true) : null,
             options.buildings ? fetchData(base, manifest.buildings.file) : null,
         ])
-        const [schedules, terrain] = options.routing ? await Promise.all([
-            fetchData(base, manifest.schedules.file), fetchData(base, manifest.terrain_10m.file, true)]) : [null, null]
+        const [schedules, terrain, aviation] = options.routing ? await Promise.all([
+            fetchData(base, manifest.schedules.file), fetchData(base, manifest.terrain_10m.file, true),
+            manifest.aviation ? fetchData(base, manifest.aviation.file) : null]) : [null, null, null]
+        const gameClock = (options.routing || options.gameClock) && manifest.game_clock
+            ? await fetchData(base, manifest.game_clock.file) : null
+        const vehicles = options.routing && gameClock && manifest.transit_schedule
+            ? await fetchData(base, manifest.transit_schedule.file) : null
         const icons = options.icons || base + "../images/places/"
-        return new Geo(manifest, geocoding, premises, land, {...options, routes, landmarks: lm, places, categories, icons, elevation, schedules, terrain, buildings})
+        return new Geo(manifest, geocoding, premises, land, {...options, routes, landmarks: lm, places, categories, icons, elevation, schedules, terrain, buildings, aviation, gameClock, vehicles})
     }
 
     // ---------------------------------------------------------------- lookups
@@ -316,6 +322,7 @@ inside Leonida; outside: the water body alone (or "International waters").
             this.options = {...DEFAULTS}
             for (const k of Object.keys(DEFAULTS)) if (extra[k] !== undefined) this.options[k] = extra[k]
             this.manifest = manifest
+            this.gameClock = extra.gameClock
             this.buildings = extra.buildings ?? null
             this.version = VERSION
             const g = geocoding, s = g.strings
@@ -363,7 +370,7 @@ inside Leonida; outside: the water body alone (or "International waters").
             this.iconBase = extra.icons || ""
             this.loadPoints(extra.landmarks, extra.places)
             this.router = extra.schedules && extra.terrain && this.routesData
-                ? new Router(this, this.routesData, extra.schedules, extra.terrain, manifest.terrain_10m) : null
+                ? new Router(this, this.routesData, extra.schedules, extra.terrain, manifest.terrain_10m, extra.aviation, extra.vehicles) : null
             this.searchIndex = null   // built on the first search
         }
 
@@ -620,13 +627,16 @@ inside Leonida; outside: the water body alone (or "International waters").
             this.roadNames = new Set()
             if (!routes) return
             const nodes = routes.roads.nodes
+            const waterIndex = routes.node_flags.indexOf("PNF_WaterNode")
+            const waterBit = waterIndex < 0 ? 0 : 1 << waterIndex
             for (const [ids, cls, name] of routes.roads.ways) {
                 if (!name || ROAD_SKIP.has(routes.classes[cls])) continue
                 const short = routes.names[name]
                 if (!short || short === "unknown" || /unknown/.test(short)) continue
-                this.roadNames.add(short)
                 for (let i = 1; i < ids.length; i++) {
                     const a = nodes[ids[i - 1]], b = nodes[ids[i]]
+                    if (a[3] & b[3] & waterBit) continue
+                    this.roadNames.add(short)
                     const seg = [a[0], a[1], b[0], b[1], short]
                     for (let gx = Math.floor(Math.min(a[0], b[0]) / GRID); gx <= Math.floor(Math.max(a[0], b[0]) / GRID); gx++)
                         for (let gy = Math.floor(Math.min(a[1], b[1]) / GRID); gy <= Math.floor(Math.max(a[1], b[1]) / GRID); gy++) {
@@ -986,7 +996,9 @@ inside Leonida; outside: the water body alone (or "International waters").
     // or the end point is in). Costs are real seconds; the clock (departure, schedules) is game time in
     // ms, which runs 12 times faster.
     const KMH_PER_MPH = 1.609344
-    const SPEED = {default: 20 * KMH_PER_MPH, walk: 4 * KMH_PER_MPH, swim: 2 * KMH_PER_MPH}
+    const SPEED = {default: 25 * KMH_PER_MPH, walk: 5 * KMH_PER_MPH, swim: 2.5 * KMH_PER_MPH,
+                   boat: 25 * KMH_PER_MPH, boat_lane: 50 * KMH_PER_MPH,
+                   bicycle: 10 * KMH_PER_MPH, bike_lane: 20 * KMH_PER_MPH}
     const GAME_MS_PER_REAL_SECOND = 1000 * 60 / 5
     const ROUTE_SKIP = new Set(["train_track", "bike_lane"])
     const NEIGHBORS = [[-1, -1, Math.SQRT2], [0, -1, 1], [1, -1, Math.SQRT2], [-1, 0, 1], [1, 0, 1],
@@ -1042,8 +1054,13 @@ inside Leonida; outside: the water body alone (or "International waters").
     const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1])
     const secondsFor = (meters, kmh) => meters * 3.6 / kmh
 
+    class NoSurfaceRoute extends Error {}
+
     class Router {
-        constructor(geo, routes, schedules, terrain, grid) {
+        constructor(geo, routes, schedules, terrain, grid, aviation, vehicles) {
+            this.vehicles = vehicles
+            this.vehicleClocks = new Map()
+            this.aviation = aviation
             this.geo = geo
             this.grid = {cells: terrain, w: grid.size[0], h: grid.size[1], x0: grid.origin[0], y0: grid.origin[1], size: grid.spacing}
             const R = routes.roads
@@ -1053,16 +1070,38 @@ inside Leonida; outside: the water body alone (or "International waters").
                 .filter(b => b >= 0).reduce((m, b) => m | (1 << b), 0)
             const ramp = i => (R.nodes[i][3] & rampBits) !== 0
             this.names = routes.names
+            const waterIndex = routes.node_flags.indexOf("PNF_WaterNode")
+            const waterBit = waterIndex < 0 ? 0 : 1 << waterIndex
+            this.waterLinks = []
+            this.shippingCells = null
+            this.boatGraph = null
+            this.pavement = routes.pavement
+            const bikeFlag = routes.node_flags.indexOf("PNF_HasBikeLane")
+            const bikeBit = bikeFlag < 0 ? 0 : 1 << bikeFlag
+            const blockedFlags = ["PNF_IsInInterior", "PNF_Elevated", "PNF_DrawBridge", "PNF_Bridge", "PNF_LowBridge", "PNF_InTunnel"]
+                .map(flag => routes.node_flags.indexOf(flag)).filter(index => index >= 0)
+            const bikeEdges = []
+            this.terrainAccessBlocked = R.nodes.map(n => blockedFlags.some(bit => Math.floor(n[3] / 2 ** bit) % 2 === 1))
+            this.bikeways = {nodes: this.nodes.slice(), edges: bikeEdges, blocked: this.terrainAccessBlocked}
             this.edges = []   // [a, b, class, oneway (0 both, 1 a->b, 2 b->a), speed km/h, name, ramp]
             // oneway is for routing: 0 also on one-way roads that the game's GPS may use both ways
             const gpsBothWays = new Set(R.gps_both_ways || [])
             for (const [way, [ids, cls, name, mph, fwd, back]] of R.ways.entries()) {
                 const c = routes.classes[cls]
-                if (ROUTE_SKIP.has(c)) continue
+                if (c === "train_track") continue
                 const oneway = gpsBothWays.has(way) ? 0 : fwd > 0 && back === 0 ? 1 : back > 0 && fwd === 0 ? 2 : 0
-                for (let i = 1; i < ids.length; i++)
-                    this.edges.push([ids[i - 1], ids[i], c, oneway, mph > 0 ? mph * KMH_PER_MPH : SPEED.default, name,
-                                     ramp(ids[i - 1]) && ramp(ids[i])])
+                for (let i = 1; i < ids.length; i++) {
+                    const a = ids[i - 1], b = ids[i]
+                    const shared = R.nodes[a][3] & R.nodes[b][3]
+                    if (c === "bike_lane" || (shared & bikeBit)) {
+                        if (!(shared & waterBit)) bikeEdges.push([a, b,
+                            mph > 0 ? Math.min(SPEED.bike_lane, mph * KMH_PER_MPH) : SPEED.bike_lane,
+                            this.names[name], c === "bike_lane" ? 0 : fwd > 0 && back === 0 ? 1 : back > 0 && fwd === 0 ? 2 : 0])
+                    }
+                    if (ROUTE_SKIP.has(c)) continue
+                    if (shared & waterBit) this.waterLinks.push([a, b, oneway, name])
+                    else this.edges.push([a, b, c, oneway, mph > 0 ? mph * KMH_PER_MPH : SPEED.default, name, ramp(a) && ramp(b)])
+                }
             }
             // node lookup by position (10 m buckets)
             this.nodeBuckets = new Map()
@@ -1096,17 +1135,18 @@ inside Leonida; outside: the water body alone (or "International waters").
         elevation(p) {
             return p[2] !== undefined && p[2] !== null ? p[2] : Math.max(0, this.geo.elevationAt(p[0], p[1]) || 0)
         }
-        walkSeconds(a, b, horizontal) {
+        walkSeconds(a, b, horizontal, baseSpeed = SPEED.walk) {
             horizontal = horizontal === undefined ? dist(a, b) : horizontal
             if (horizontal < 0.01) return 0
             const dz = this.elevation(b) - this.elevation(a)
             const angle = Math.atan2(Math.abs(dz), horizontal)
             const penalty = dz > 0 ? 1 : dz < 0 ? 0.5 : 0
-            const speed = SPEED.walk * Math.max(0, 1 - penalty * angle / (Math.PI / 2))
+            const speed = baseSpeed * Math.max(0, 1 - penalty * angle / (Math.PI / 2))
             return speed < 0.001 ? Infinity : secondsFor(Math.hypot(horizontal, dz), speed)
         }
         modeSeconds(mode, a, b, meters) {
-            return mode === "walk" ? this.walkSeconds(a, b, meters) : secondsFor(meters === undefined ? dist(a, b) : meters, SPEED[mode])
+            return mode === "walk" || mode === "bicycle" ? this.walkSeconds(a, b, meters, SPEED[mode])
+                : secondsFor(meters === undefined ? dist(a, b) : meters, SPEED[mode])
         }
 
         prepareFerries() {
@@ -1129,9 +1169,15 @@ inside Leonida; outside: the water body alone (or "International waters").
                     links[dock].push([road, -1, s, {kind: "ferry-access", meters: m}])
                 }
                 const [a, b] = f.terminals.map(t => t.dock)
-                const s = secondsFor(f.meters, f.speed_kmh)
-                links[a].push([b, -1, s, {kind: "ferry", ferry: f, meters: f.meters, points: f.points}])
-                links[b].push([a, -1, s, {kind: "ferry", ferry: f, meters: f.meters, points: f.points.slice().reverse()}])
+                const legacySeconds = secondsFor(f.meters, f.speed_kmh)
+                const crossings = f.crossings || [{points: f.points, seconds: legacySeconds},
+                    {points: f.points.slice().reverse(), seconds: legacySeconds}]
+                crossings.forEach(({points, seconds}, i) => {
+                    const meters = points.slice(1).reduce((sum, p, k) => sum + dist(points[k], p), 0)
+                    const terminals = i ? f.terminals.slice().reverse() : f.terminals
+                    links[i ? b : a].push([i ? a : b, -1, seconds,
+                        {kind: "ferry", ferry: {...f, terminals}, meters, points}])
+                })
             }
         }
 
@@ -1161,20 +1207,40 @@ inside Leonida; outside: the water body alone (or "International waters").
             return links
         }
         addTransit(links) {
-            for (const line of this.schedules.lines) {
+            for (const [lineIndex, line] of this.schedules.lines.entries()) {
                 const run = {...line, mode: line.metro ? "metro" : line.mode}
-                const factor = run.mode === "bus" ? (run.overland ? 0.75 : 0.5) : 1
+                const factor = !run.service && run.mode === "bus" ? (run.overland ? 0.75 : 0.5) : 1
                 const first = links.length
                 const stopNode = run.calls.map(c => this.nodeAt(c.stop, 1))
                 const platNode = run.calls.map((c, i) => c.platform ? this.nodeAt(c.platform, 1) : stopNode[i])
                 if (stopNode.includes(-1) || platNode.includes(-1)) throw new Error(`gtageolib: a stop of ${run.name} is off the road graph`)
-                run.calls.forEach(() => { links.push([]); this.nodes.push(null) })
+                const dwell = run.dwell_seconds || 0
+                const count = run.calls.length
+                const departureOffset = dwell ? count : 0
+                const model = this.vehicles?.lines[lineIndex]
+                if (model && (model.name !== run.name || model.departureOffsets.length !== count
+                    || dist(model.firstStop, run.calls[0].platform || run.calls[0].stop) > 0.01)) {
+                    throw new Error(`gtageolib: transit vehicle data does not match the stops of ${run.name}`)
+                }
+                if (!model) for (let i = 0; i < count + departureOffset; i++) { links.push([]); this.nodes.push(null) }
                 run.calls.forEach((call, i) => {
-                    const onBoard = first + i, next = (i + 1) % run.calls.length
-                    links[platNode[i]].push([onBoard, -1, 0, {run, kind: "board"}])
-                    links[onBoard].push([platNode[i], -1, 0, {run, kind: "alight"}])
-                    links[onBoard].push([first + next, -1, call.ride.seconds / factor,
-                                         {run, kind: "ride", call, next: run.calls[next], from: platNode[i], to: platNode[next]}])
+                    const arrival = first + i, departure = arrival + departureOffset, next = (i + 1) % count
+                    if (model) {
+                        const board = {model, stop: i}
+                        for (let offset = 1; offset < count; offset++) {
+                            const target = (i + offset) % count
+                            const ride = model.departureOffsets[target] - model.departureOffsets[i] - dwell
+                                + (target < i ? model.lapSeconds : 0)
+                            links[platNode[i]].push([platNode[target], -1, ride,
+                                {kind: "scheduledRide", run, board, platform: platNode, arrival: target}])
+                        }
+                    } else {
+                        links[platNode[i]].push([departure, -1, 0, {run, kind: "board"}])
+                        links[arrival].push([platNode[i], -1, 0, {run, kind: "alight"}])
+                        if (dwell) links[arrival].push([departure, -1, dwell, {run, kind: "dwell"}])
+                        links[departure].push([first + next, -1, call.ride.seconds / factor,
+                            {run, kind: "ride", call, next: run.calls[next], from: platNode[i], to: platNode[next]}])
+                    }
                     if (call.platform && stopNode[i] !== platNode[i]) {
                         const [za, zb] = call.access_z || []
                         const a = [...this.nodes[stopNode[i]].slice(0, 2), za], b = [...this.nodes[platNode[i]].slice(0, 2), zb]
@@ -1186,7 +1252,59 @@ inside Leonida; outside: the water body alone (or "International waters").
             }
         }
 
-        // wait (real seconds) for a line at game time `time` (ms): half a headway, as Leonida
+        // Convert the selected local game minute to real time since the reproducible 10 AM start.
+        vehicleClock(date, minute) {
+            if (!this.vehicles) return null
+            let clock = this.vehicleClocks.get(date)
+            if (!clock) {
+                const profile = this.geo.gameClock.days.find(day => day.id === date)
+                const rates = profile.north && profile.boundaryY <= 0 ? profile.north : profile.south
+                clock = [0]
+                for (let i = 0; i < rates.length; i++) clock.push(clock[i] + rates[(this.vehicles.startMinute + i) % rates.length])
+                this.vehicleClocks.set(date, clock)
+            }
+            const relative = minute - this.vehicles.startMinute
+            const elapsed = relative < 0 ? relative + 1440 : relative
+            const whole = Math.floor(elapsed), index = whole % 1440
+            return (Math.floor(whole / 1440) * clock[1440] + clock[index]
+                + (elapsed - whole) * (clock[index + 1] - clock[index])) / 1000
+        }
+
+        // A vehicle can board us at its next stop departure, provided the same
+        // vehicle remains in service until the selected alighting stop.
+        scheduledDepartures(board, date, now) {
+            const {model, stop} = board
+            const candidates = []
+            const lap = model.lapSeconds, atStop = model.departureOffsets[stop]
+            for (const [appears, retires, phase] of model.lives[date]) {
+                if (retires < now) continue
+                const first = Math.max(now, appears)
+                const cycle = Math.ceil((first + phase - atStop - 1e-8) / lap)
+                const departure = atStop + cycle * lap - phase
+                if (departure <= retires) candidates.push([departure, retires])
+            }
+            return candidates.sort((a, b) => a[0] - b[0])
+        }
+
+        scheduledRideStep(arc, seconds) {
+            const [, , ride, {run, platform, board, arrival}] = arc
+            const count = run.calls.length
+            const from = board.stop
+            const points = [this.nodes[platform[from]].slice(0, 2)], calls = []
+            let meters = 0
+            for (let stop = from; stop !== arrival; stop = (stop + 1) % count) {
+                const next = (stop + 1) % count, call = run.calls[next]
+                const end = this.nodes[platform[next]].slice(0, 2)
+                points.push(...run.calls[stop].ride.points, end)
+                calls.push({name: call.station || call.name || "", location: xy(end)})
+                meters += run.calls[stop].ride.meters
+            }
+            return {mode: run.mode, name: run.name, line: run, stops: calls.length, meters, seconds: ride,
+                wait: Math.max(0, seconds - ride), start: points[0], end: points.at(-1), points,
+                fromCall: run.calls[from], toCall: run.calls[arrival], calls}
+        }
+
+        // wait (real seconds) for a line without vehicle simulation at game time `time` (ms): half a headway, as Leonida
         boardingWait(run, time) {
             const S = this.schedules.service
             const metro = run.mode === "metro"
@@ -1198,6 +1316,14 @@ inside Leonida; outside: the water body alone (or "International waters").
             for (let k = 0; k < 2; k++) {
                 const date = new Date(Date.UTC(today.y, today.mo - 1, today.d + k))
                 const [y, mo, d] = [date.getUTCFullYear(), date.getUTCMonth() + 1, date.getUTCDate()]
+                if (run.service) {
+                    for (const [from, to, vehicles, headway] of run.service) {
+                        if (!vehicles || time >= zoneMs(y, mo, d, to * 60)) continue
+                        const boarding = Math.max(time, zoneMs(y, mo, d, from * 60)) + headway / 2 * GAME_MS_PER_REAL_SECOND
+                        earliest = Math.min(earliest, boarding)
+                    }
+                    continue
+                }
                 const weekend = date.getUTCDay() === 0 || date.getUTCDay() === 6
                 const periods = (weekend ? S.weekend : S.weekday).slice()
                 if (!metro) periods.unshift(...S.night)
@@ -1212,7 +1338,7 @@ inside Leonida; outside: the water body alone (or "International waters").
             return (earliest - time) / GAME_MS_PER_REAL_SECOND
         }
 
-        shortestPath(start, end, links, modes, departure) {
+        shortestPath(start, end, links, modes, departure, accessSeconds = 0) {
             const n = links.length
             const cost = new Float64Array(n).fill(Infinity)
             const prevNode = new Int32Array(n).fill(-1), prevArc = new Array(n)
@@ -1222,13 +1348,23 @@ inside Leonida; outside: the water body alone (or "International waters").
                 const [c, node] = q.pop()
                 if (c !== cost[node]) continue
                 if (node === end) break
+                let boards
                 for (const arc of links[node]) {
                     const [next, , s, tr] = arc
                     if (tr && tr.run && !modes[tr.run.mode]) continue
                     if (tr && (tr.kind === "ferry" || tr.kind === "ferry-access") && !modes.ferry) continue
                     const boarding = tr && tr.kind === "board" ? tr.run : null
-                    const wait = boarding ? this.boardingWait(boarding, departure + c * GAME_MS_PER_REAL_SECOND)
-                        : tr && tr.kind === "ferry" ? this.boardingWait({mode: "ferry", name: "", overland: true}, departure + c * GAME_MS_PER_REAL_SECOND) : 0
+                    if (c + s >= cost[next]) continue
+                    let wait = boarding ? this.boardingWait(boarding, departure + c * GAME_MS_PER_REAL_SECOND) : 0
+                    if (tr?.kind === "scheduledRide") {
+                        if (modes.vehicleElapsed == null) continue
+                        const now = modes.vehicleElapsed + accessSeconds + c
+                        boards ??= new Map()
+                        if (!boards.has(tr.board)) boards.set(tr.board, this.scheduledDepartures(tr.board, modes.vehicleDate, now))
+                        const vehicle = boards.get(tr.board).find(([leaves, retires]) => leaves + s <= retires + 1e-8)
+                        if (!vehicle) continue
+                        wait = Math.max(0, vehicle[0] - now)
+                    }
                     const cand = c + s + wait
                     if (cand >= cost[next]) continue
                     cost[next] = cand; prevNode[next] = node; prevArc[next] = arc
@@ -1246,7 +1382,7 @@ inside Leonida; outside: the water body alone (or "International waters").
         }
 
         // largest strongly connected component: the nodes a path across open ground may join
-        buildGoals(links) {
+        buildGoals(links, landAccess = true) {
             const count = this.nodes.length, n = Math.min(count, links.length)
             const reverse = Array.from({length: n}, () => [])
             for (let a = 0; a < n; a++) for (const [b] of links[a]) if (b < n) reverse[b].push(a)
@@ -1279,7 +1415,7 @@ inside Leonida; outside: the water body alone (or "International waters").
             const docks = new Set(this.ferries.flatMap(f => f.terminals.map(t => t.dock)))
             const goals = new Map()
             for (const node of largest) {
-                if (docks.has(node) || !this.nodes[node]) continue
+                if (docks.has(node) || !this.nodes[node] || (landAccess && this.terrainAccessBlocked[node])) continue
                 const cell = this.cellFor(this.nodes[node])
                 if (!goals.has(cell)) goals.set(cell, [])
                 goals.get(cell).push(node)
@@ -1298,7 +1434,41 @@ inside Leonida; outside: the water body alone (or "International waters").
             const G = this.grid, r = Math.floor(cell / G.w), c = cell - r * G.w
             return [G.x0 + (c + 0.5) * G.size, G.y0 - (r + 0.5) * G.size]
         }
-        cellMode(cell) { return this.grid.cells[cell] === WATER ? "swim" : "walk" }
+        shippingGrid() {
+            if (this.shippingCells) return this.shippingCells
+            const G = this.grid
+            this.shippingCells = new Uint8Array(G.cells.length)
+            for (const [a, b] of this.waterLinks) {
+                const p = this.nodes[a], q = this.nodes[b]
+                const count = Math.max(1, Math.ceil(2 * dist(p, q) / G.size))
+                for (let i = 0; i <= count; i++) {
+                    const x = p[0] + (q[0] - p[0]) * i / count, y = p[1] + (q[1] - p[1]) * i / count
+                    if (x < G.x0 || x >= G.x0 + G.w * G.size || y <= G.y0 - G.h * G.size || y > G.y0) continue
+                    const cell = this.cellFor([x, y])
+                    if (G.cells[cell] === WATER) this.shippingCells[cell] = 1
+                }
+            }
+            return this.shippingCells
+        }
+        boatNetwork() {
+            if (!this.boatGraph) {
+                const links = Array.from({length: this.nodes.length}, () => [])
+                for (const [a, b, oneway, name] of this.waterLinks) {
+                    const seconds = secondsFor(dist(this.nodes[a], this.nodes[b]), SPEED.boat_lane)
+                    if (oneway !== 2) links[a].push([b, name, seconds])
+                    if (oneway !== 1) links[b].push([a, name, seconds])
+                }
+                const goals = this.buildGoals(links, false)
+                for (const cell of goals.keys()) if (this.grid.cells[cell] !== WATER) goals.delete(cell)
+                this.boatGraph = {links, goals}
+            }
+            return this.boatGraph
+        }
+        cellMode(cell, boat) {
+            if (this.grid.cells[cell] !== WATER) return "walk"
+            if (!boat) return "swim"
+            return boat[cell] ? "boat_lane" : "boat"
+        }
         // the building cells connected to the start / end cell may be crossed (leaving or entering that
         // building); all other building cells are blocked
         openBuildings(...cells) {
@@ -1319,11 +1489,11 @@ inside Leonida; outside: the water body alone (or "International waters").
             return open
         }
         passable(cell, open) { return this.grid.cells[cell] !== BUILDING || open.has(cell) }
-        edgeSeconds(a, b, meters) {
-            const pa = this.center(a), pb = this.center(b), ma = this.cellMode(a), mb = this.cellMode(b)
+        edgeSeconds(a, b, meters, boat) {
+            const pa = this.center(a), pb = this.center(b), ma = this.cellMode(a, boat), mb = this.cellMode(b, boat)
             if (ma === mb) return this.modeSeconds(ma, pa, pb, meters)
             const mid = [(pa[0] + pb[0]) / 2, (pa[1] + pb[1]) / 2]
-            return this.modeSeconds(ma, pa, mid, meters / 2) + this.modeSeconds(mb, mid, pb, meters / 2)
+            return this.modeSeconds(ma, pa, mid, meters / 2) + this.modeSeconds(mb, mid, pb, meters / 2) + boatTransferSeconds(ma, mb, boat)
         }
         nearestLand(point) {
             const G = this.grid
@@ -1335,22 +1505,22 @@ inside Leonida; outside: the water body alone (or "International waters").
             }
             return best
         }
-        // steps along grid cells, switching walk / swim at cell borders
-        cellSteps(steps, cells, from, to) {
+        // steps along grid cells, switching between land and water modes at cell borders
+        cellSteps(steps, cells, from, to, boat) {
             let prior = from, priorCell = cells[0]
             const pts = [from]
             for (const cell of cells) {
-                const p = this.center(cell), m = dist(prior, p), ma = this.cellMode(priorCell), mb = this.cellMode(cell)
+                const p = this.center(cell), m = dist(prior, p), ma = this.cellMode(priorCell, boat), mb = this.cellMode(cell, boat)
                 if (ma === mb) addStep(steps, ma, "", m, this.modeSeconds(ma, prior, p, m), prior, p)
                 else {
                     const mid = [(prior[0] + p[0]) / 2, (prior[1] + p[1]) / 2]
                     addStep(steps, ma, "", m / 2, this.modeSeconds(ma, prior, mid, m / 2), prior, mid)
-                    addStep(steps, mb, "", m / 2, this.modeSeconds(mb, mid, p, m / 2), mid, p)
+                    addStep(steps, mb, "", m / 2, this.modeSeconds(mb, mid, p, m / 2) + boatTransferSeconds(ma, mb, boat), mid, p)
                 }
                 if (m > 0.01) pts.push(p)
                 prior = p; priorCell = cell
             }
-            const last = cells[cells.length - 1], mode = this.cellMode(last), m = dist(prior, to)
+            const last = cells[cells.length - 1], mode = this.cellMode(last, boat), m = dist(prior, to)
             addStep(steps, mode, "", m, this.modeSeconds(mode, prior, to, m), prior, to)
             return pts
         }
@@ -1374,30 +1544,31 @@ inside Leonida; outside: the water body alone (or "International waters").
             return [...walls].every(cell => footprint.has(cell)) ? footprint : null
         }
         // from a point across open ground to the nearest (in time) node of the network
-        connector(point, goals, open, retryEnclosed = true) {
+        connector(point, goals, open, boat, retryEnclosed = true, waterAccess = false, limit = Infinity) {
             const G = this.grid, total = G.w * G.h
             const startCell = this.cellFor(point)   // in water: swims (Leonida jumped to the nearest land cell)
             const cost = new Float64Array(total).fill(Infinity), prev = new Int32Array(total).fill(-1)
             const closed = new Uint8Array(total), q = new MinHeap()
             cost[startCell] = 0; q.push(0, startCell)
-            let goalCell = -1, goalNode = -1, goalCost = Infinity
+            let goalCell = -1, goalNode = -1, goalCost = limit
             while (q.items.length) {
                 const [c, cell] = q.pop()
                 if (closed[cell] || c !== cost[cell]) continue
                 if (c >= goalCost) break
                 closed[cell] = 1
-                const ctr = this.center(cell), mode = this.cellMode(cell)
+                const ctr = this.center(cell), mode = this.cellMode(cell, boat)
                 for (const node of goals.get(cell) || []) {
                     const cand = c + this.modeSeconds(mode, ctr, this.nodes[node])
                     if (cand < goalCost) { goalCost = cand; goalCell = cell; goalNode = node }
                 }
                 const r = Math.floor(cell / G.w), col = cell - r * G.w
+                const onWater = waterAccess && G.cells[cell] === WATER
                 for (const [dx, dy, f] of NEIGHBORS) {
                     const nc = col + dx, nr = r + dy
                     if (nc < 0 || nc >= G.w || nr < 0 || nr >= G.h) continue
                     const next = nr * G.w + nc
-                    if (closed[next] || !this.passable(next, open)) continue
-                    const cand = c + this.edgeSeconds(cell, next, f * G.size)
+                    if (closed[next] || !this.passable(next, open) || (onWater && G.cells[next] !== WATER)) continue
+                    const cand = c + this.edgeSeconds(cell, next, f * G.size, boat)
                     if (cand >= cost[next]) continue
                     cost[next] = cand; prev[next] = cell; q.push(cand, next)
                 }
@@ -1405,24 +1576,25 @@ inside Leonida; outside: the water body alone (or "International waters").
             if (goalNode < 0) {
                 if (retryEnclosed && goals.size && G.cells[startCell] === LAND) {
                     const footprint = this.enclosingBuilding(closed, open)
-                    if (footprint) return this.connector(point, goals, new Set([...open, ...footprint]), false)
+                    if (footprint) return this.connector(point, goals, new Set([...open, ...footprint]), boat, false, waterAccess, limit)
                 }
-                throw new Error("gtageolib: no road can be reached from this place")
+                if (boat) return null
+                throw new NoSurfaceRoute("gtageolib: no road can be reached from this place")
             }
             const cells = [goalCell]
             while (cells[cells.length - 1] !== startCell) cells.push(prev[cells[cells.length - 1]])
             cells.reverse()
             const steps = []
-            const first = this.center(startCell), m0 = dist(point, first), mode0 = this.cellMode(startCell)
+            const first = this.center(startCell), m0 = dist(point, first), mode0 = this.cellMode(startCell, boat)
             addStep(steps, mode0, "", m0, this.modeSeconds(mode0, point, first, m0), point, first)
-            this.cellSteps(steps, cells, first, this.nodes[goalNode])
+            this.cellSteps(steps, cells, first, this.nodes[goalNode], boat)
             return {node: goalNode, steps, open}
         }
-        directPath(a, b, open) {
+        directPath(a, b, open, boat, optional = false) {
             const G = this.grid, total = G.w * G.h, start = this.cellFor(a), goal = this.cellFor(b)
             const cost = new Float64Array(total).fill(Infinity), prev = new Int32Array(total).fill(-1)
             const closed = new Uint8Array(total), q = new MinHeap()
-            const gr = Math.floor(goal / G.w), gc = goal - gr * G.w, perMeter = secondsFor(1, SPEED.walk)
+            const gr = Math.floor(goal / G.w), gc = goal - gr * G.w, perMeter = secondsFor(1, boat ? SPEED.boat_lane : SPEED.walk)
             cost[start] = 0; q.push(0, start)
             while (q.items.length) {
                 const [, cell] = q.pop()
@@ -1435,18 +1607,21 @@ inside Leonida; outside: the water body alone (or "International waters").
                     if (nc < 0 || nc >= G.w || nr < 0 || nr >= G.h) continue
                     const next = nr * G.w + nc
                     if (closed[next] || !this.passable(next, open)) continue
-                    const cand = c + this.edgeSeconds(cell, next, f * G.size)
+                    const cand = c + this.edgeSeconds(cell, next, f * G.size, boat)
                     if (cand >= cost[next]) continue
                     cost[next] = cand; prev[next] = cell
                     q.push(cand + Math.hypot(nc - gc, nr - gr) * G.size * perMeter, next)
                 }
             }
-            if (!Number.isFinite(cost[goal])) throw new Error("gtageolib: no path across open ground connects these places")
+            if (!Number.isFinite(cost[goal])) {
+                if (optional) return null
+                throw new NoSurfaceRoute("gtageolib: no path across open ground connects these places")
+            }
             const cells = [goal]
             while (cells[cells.length - 1] !== start) cells.push(prev[cells[cells.length - 1]])
             cells.reverse()
             const steps = []
-            this.cellSteps(steps, cells, a, b)
+            this.cellSteps(steps, cells, a, b, boat)
             return steps
         }
 
@@ -1456,17 +1631,23 @@ inside Leonida; outside: the water body alone (or "International waters").
             if (roadMode === "walk" && !this.walk) { this.walk = this.buildWalk(); this.walkGoals = this.buildGoals(this.walk) }
             const links = roadMode === "drive" ? this.drive : this.walk
             const goals = roadMode === "drive" ? this.driveGoals : this.walkGoals
-            const sc = this.connector(a, goals, open)
+            const sc = this.connector(a, goals, open, modes.boat)
+            if (!sc) return null
             const access = sc.steps.reduce((s, x) => s + x.meters, 0)
-            if (dist(a, b) < access) return this.directPath(a, b, sc.open)
-            const ec = this.connector(b, goals, open)
+            if (dist(a, b) < access) return this.directPath(a, b, sc.open, modes.boat, Boolean(modes.boat))
+            const ec = this.connector(b, goals, open, modes.boat)
+            if (!ec) return null
             const accessSeconds = sc.steps.reduce((s, x) => s + x.seconds, 0)
-            const path = this.shortestPath(sc.node, ec.node, links, modes, departure + accessSeconds * GAME_MS_PER_REAL_SECOND)
+            const path = this.shortestPath(sc.node, ec.node, links, modes, departure + accessSeconds * GAME_MS_PER_REAL_SECOND, accessSeconds)
             if (!path) return null
             const steps = sc.steps.map(s => ({...s, points: s.points.slice()}))
             let ride = null, waitBefore = 0
             path.arcs.forEach(({arc, seconds}, i) => {
                 const [, edge, s, tr] = arc
+                if (tr?.kind === "scheduledRide") {
+                    steps.push(this.scheduledRideStep(arc, seconds))
+                    return
+                }
                 if (tr && tr.kind === "ferry") {
                     steps.push({mode: "ferry", name: tr.ferry.name, line: tr.ferry, meters: tr.meters, seconds: s, wait: seconds - s,
                                 points: tr.points, start: tr.points[0], end: tr.points[tr.points.length - 1], stops: 1})
@@ -1474,6 +1655,7 @@ inside Leonida; outside: the water body alone (or "International waters").
                 }
                 if (tr && tr.kind === "board") { waitBefore = seconds; ride = null; return }
                 if (tr && tr.kind === "alight") return
+                if (tr && tr.kind === "dwell") { ride.seconds += seconds; return }
                 if (tr && tr.kind === "ride") {
                     const pts = [this.nodes[tr.from].slice(0, 2), ...tr.call.ride.points, this.nodes[tr.to].slice(0, 2)]
                     if (!ride) {
@@ -1494,37 +1676,364 @@ inside Leonida; outside: the water body alone (or "International waters").
                     return
                 }
                 const e = this.edges[edge]
-                addStep(steps, roadMode, e[5] ? this.names[e[5]] : "", dist(from, to), seconds, from, to)
+                const previousEdge = i > 0 ? this.edges[path.arcs[i - 1].arc[1]] : null
+                const turn = roadMode === "drive" && !e[5] && previousEdge && !previousEdge[5]
+                    && isManeuver(this.nodes[path.nodes[i - 1]], from, to)
+                addStep(steps, roadMode, e[5] ? this.names[e[5]] : "", dist(from, to), seconds, from, to, undefined, turn)
             })
             for (const s of ec.steps.slice().reverse())
                 addStep(steps, s.mode, s.name, s.meters, s.seconds, s.end, s.start, s.points.slice().reverse())
             return steps
         }
 
-        leg(a, b, modes, departure) {
-            const transit = modes.bus || modes.train || modes.metro
-            if (!modes.car) return this.roadLeg(a, b, "walk", modes, departure) || this.directPath(a, b, this.openBuildings(this.cellFor(a), this.cellFor(b)))
-            const driving = this.roadLeg(a, b, "drive", modes, departure)
-            if (transit) {
-                const walking = this.roadLeg(a, b, "walk", modes, departure)
-                const total = steps => steps.reduce((s, x) => s + x.seconds + (x.wait || 0), 0)
-                if (walking && walking.some(s => s.stops) && (!driving || total(walking) < total(driving))) return walking
+        boatLeg(a, b, boat, limit) {
+            const {links, goals} = this.boatNetwork()
+            if (!goals.size) return null
+            const open = this.openBuildings(this.cellFor(a), this.cellFor(b))
+            const start = this.connector(a, goals, open, boat, true, true, limit)
+            if (!start) return null
+            const end = this.connector(b, goals, open, boat, true, true, limit - routeSeconds(start.steps))
+            if (!end) return null
+            const path = this.shortestPath(start.node, end.node, links, {}, 0)
+            if (!path) return null
+            const steps = start.steps
+            path.arcs.forEach(({arc}, i) => {
+                const p = this.nodes[path.nodes[i]], q = this.nodes[path.nodes[i + 1]]
+                addStep(steps, "boat", this.names[arc[1]], dist(p, q), arc[2], p, q)
+            })
+            for (const s of end.steps.reverse()) {
+                addStep(steps, s.mode, "", s.meters, s.seconds, s.end, s.start, s.points.slice().reverse())
             }
-            if (!driving) throw new Error("gtageolib: no road route connects these places")
+            return steps
+        }
+
+        networkLeg(a, b, modes, departure) {
+            if (!modes.car) return this.roadLeg(a, b, "walk", modes, departure)
+            const driving = this.roadLeg(a, b, "drive", modes, departure)
+            if (modes.bus || modes.train || modes.metro) {
+                const walking = this.roadLeg(a, b, "walk", modes, departure)
+                if (walking && walking.some(s => s.stops) && (!driving || routeSeconds(walking) < routeSeconds(driving))) return walking
+            }
             return driving
+        }
+
+        activeNetwork(bicycle) {
+            const key = bicycle ? "bicycleNetwork" : "pavementNetwork"
+            if (this[key]) return this[key]
+            const network = bicycle ? this.bikeways : this.pavement
+            const links = Array.from({length: network.nodes.length}, () => [])
+            const cells = new Map(), access = new Map()
+            const link = (a, b, speed, name) => {
+                const p = network.nodes[a], q = network.nodes[b], meters = dist(p, q)
+                const seconds = secondsFor(meters, bicycle ? speed : SPEED.walk)
+                links[a].push([b, seconds, name])
+            }
+            if (bicycle) {
+                for (const [a, b, speed, name, oneway] of network.edges) {
+                    if (oneway !== 2) link(a, b, speed, name)
+                    if (oneway !== 1) link(b, a, speed, name)
+                }
+            } else {
+                for (const ids of network.ways) for (let i = 1; i < ids.length; i++) {
+                    const a = ids[i - 1], b = ids[i]
+                    link(a, b, 0, ""); link(b, a, 0, "")
+                }
+            }
+            links.forEach((edges, id) => {
+                if (!edges.length || network.blocked?.[id]) return
+                const point = network.nodes[id], cell = this.cellFor(point)
+                const center = this.center(cell)
+                if (this.grid.cells[cell] !== LAND || Math.abs(point[2] - this.elevation(center)) > 5) return
+                if (!cells.has(cell)) cells.set(cell, [])
+                cells.get(cell).push(id)
+                access.set(id, cell)
+            })
+            return this[key] = {nodes: network.nodes, links, cells, access}
+        }
+
+        // Search the terrain and active-travel graph together. Indexed graph vertices
+        // stay separate from terrain cells so stacked paths do not connect by accident.
+        activeLeg(a, b, bicycle, limit) {
+            const G = this.grid, count = G.cells.length
+            const start = this.cellFor(a), goal = this.cellFor(b)
+            if (bicycle && (G.cells[start] === WATER || G.cells[goal] === WATER)) return null
+            const mode = bicycle ? "bicycle" : "walk"
+            const estimateSpeed = bicycle ? SPEED.bike_lane : SPEED.walk
+            if (secondsFor(dist(a, b), estimateSpeed) >= limit) return null
+            const graph = this.activeNetwork(bicycle)
+            const opened = this.openBuildings(start, goal)
+            const goalPoint = this.center(goal), perMeter = secondsFor(1, estimateSpeed)
+            const passable = cell => this.passable(cell, opened) && (!bicycle || G.cells[cell] !== WATER)
+            const position = id => id < count ? this.center(id) : graph.nodes[id - count]
+            const groundMode = cell => G.cells[cell] === WATER ? "swim" : mode
+            const cost = new Float64Array(count + graph.nodes.length).fill(Infinity)
+            const prev = new Int32Array(cost.length).fill(-1)
+            const names = new Map(), closed = new Uint8Array(cost.length), queue = new MinHeap()
+            const first = this.modeSeconds(groundMode(start), a, this.center(start))
+            const last = this.modeSeconds(groundMode(goal), goalPoint, b)
+            cost[start] = first
+            queue.push(first + dist(this.center(start), goalPoint) * perMeter, start)
+            const relax = (id, next, seconds, name = "") => {
+                if (closed[next]) return
+                const candidate = cost[id] + seconds
+                if (candidate >= cost[next]) return
+                const score = candidate + dist(position(next), goalPoint) * perMeter + last
+                if (score >= limit) return
+                cost[next] = candidate
+                prev[next] = id
+                if (name) names.set(next, name)
+                else names.delete(next)
+                queue.push(score, next)
+            }
+            while (queue.items.length) {
+                const [, id] = queue.pop()
+                if (closed[id]) continue
+                if (id === goal) break
+                closed[id] = 1
+                if (id >= count) {
+                    const node = id - count, cell = graph.access.get(node)
+                    for (const [next, seconds, name] of graph.links[node]) relax(id, count + next, seconds, name)
+                    if (cell !== undefined) relax(id, cell, this.modeSeconds(mode, graph.nodes[node], this.center(cell)))
+                    continue
+                }
+                const row = Math.floor(id / G.w), col = id % G.w, point = this.center(id)
+                for (const [dx, dy, factor] of NEIGHBORS) {
+                    const r = row + dy, c = col + dx, next = r * G.w + c
+                    if (r < 0 || r >= G.h || c < 0 || c >= G.w || closed[next] || !passable(next)) continue
+                    relax(id, next, bicycle ? this.modeSeconds(mode, point, this.center(next), factor * G.size)
+                        : this.edgeSeconds(id, next, factor * G.size, null))
+                }
+                for (const node of graph.cells.get(id) || []) {
+                    relax(id, count + node, this.modeSeconds(mode, point, graph.nodes[node]))
+                }
+            }
+            if (!Number.isFinite(cost[goal])) return null
+            const chain = [goal], steps = []
+            while (chain.at(-1) !== start) chain.push(prev[chain.at(-1)])
+            chain.reverse()
+            if (chain.length === 1) {
+                addStep(steps, groundMode(start), "", dist(a, b), this.modeSeconds(groundMode(start), a, b), a, b)
+                return steps
+            }
+            addStep(steps, groundMode(start), "", dist(a, position(start)), first, a, position(start))
+            for (let i = 1; i < chain.length; i++) {
+                const from = chain[i - 1], to = chain[i], p = position(from), q = position(to)
+                if (!bicycle && from < count && to < count && groundMode(from) !== groundMode(to)) {
+                    const mid = [(p[0] + q[0]) / 2, (p[1] + q[1]) / 2], half = dist(p, q) / 2
+                    addStep(steps, groundMode(from), "", half, this.modeSeconds(groundMode(from), p, mid), p, mid)
+                    addStep(steps, groundMode(to), "", half, this.modeSeconds(groundMode(to), mid, q), mid, q)
+                } else {
+                    const unnamedTurn = i > 1 && chain[i - 2] >= count && from >= count && to >= count
+                        && !names.has(from) && !names.has(to) && isManeuver(position(chain[i - 2]), p, q)
+                    addStep(steps, from < count && to < count ? groundMode(from) : mode,
+                        names.get(to) || "", dist(p, q), cost[to] - cost[from], p, q, undefined, unnamedTurn)
+                }
+            }
+            addStep(steps, groundMode(goal), "", dist(goalPoint, b), last, goalPoint, b)
+            return bicycle ? this.bicycleInstructions(steps) : steps
+        }
+
+        bicycleInstructions(steps) {
+            const result = []
+            let gapEnd = 0, gapName = ""
+            for (const [i, step] of steps.entries()) {
+                if (step.name) {
+                    gapName = ""
+                } else if (i >= gapEnd) {
+                    gapEnd = i + 1
+                    while (gapEnd < steps.length && !steps[gapEnd].name) gapEnd++
+                    const street = steps[i - 1]?.name
+                    gapName = street && steps[gapEnd]?.name === street
+                        && steps.slice(i, gapEnd).every(part => this.followsRoad(part.points, street)) ? street : ""
+                }
+                const name = step.name || gapName
+                addStep(result, step.mode, name, step.meters, step.seconds, step.start, step.end, step.points,
+                    !name && step.maneuver)
+            }
+            return result
+        }
+
+        followsRoad(points, street) {
+            const near = (x, y) => this.geo.nearestRoad(x, y, 35)?.short_name === street
+            for (let i = 1; i < points.length; i++) {
+                const a = points[i - 1], b = points[i], samples = Math.ceil(dist(a, b) / 20)
+                for (let j = 0; j < samples; j++) {
+                    if (!near(a[0] + (b[0] - a[0]) * j / samples, a[1] + (b[1] - a[1]) * j / samples)) return false
+                }
+            }
+            return near(...points.at(-1).slice(0, 2))
+        }
+
+        leg(a, b, modes, departure) {
+            const activeWalk = (!modes.car || modes.compareWalking) && this.pavement?.nodes.length
+            const useSurface = !activeWalk || modes.car || modes.bus || modes.train || modes.metro || modes.ferry || modes.boat
+            let best = useSurface ? this.trySurfaceLeg(a, b, modes, departure) : null
+            // A transit search can return a road-only walk. Use the pedestrian graph instead.
+            if (activeWalk && best && !best.some(step => step.line || step.mode === "boat" || step.mode === "drive")) best = null
+            if (this.aviation && (modes.helicopter || modes.plane)) best = this.airLeg(a, b, modes, departure, best)
+            if (modes.bicycle) best = this.activeLeg(a, b, true, best ? routeSeconds(best) : Infinity) || best
+            if (activeWalk) best = this.activeLeg(a, b, false, best ? routeSeconds(best) : Infinity) || best
+            return best
+        }
+
+        trySurfaceLeg(a, b, modes, departure) {
+            if (dist(a, b) < 0.01) return []
+            try {
+                return this.surfaceLeg(a, b, modes, departure)
+            } catch (error) {
+                if (error instanceof NoSurfaceRoute) return null
+                throw error
+            }
+        }
+
+        airAccess(place, terminal, modes, departure, outbound) {
+            if (dist(place, terminal.point) < 0.01) return []
+            const link = terminal.access
+            const access = link.meters < 0.01 ? [] : [{
+                mode: "walk", name: "", meters: link.meters,
+                seconds: outbound ? link.secondsIn : link.secondsOut,
+                points: outbound ? link.points.slice().reverse() : link.points,
+            }]
+            const [a, b] = outbound ? [place, link.anchor] : [link.anchor, place]
+            const at = outbound ? departure : departure + routeSeconds(access) * GAME_MS_PER_REAL_SECOND
+            let surface = this.trySurfaceLeg(a, b, modes, at)
+            if (modes.bicycle && dist(a, b) >= 0.01) {
+                surface = this.activeLeg(a, b, true, surface ? routeSeconds(surface) : Infinity) || surface
+            }
+            if (!surface) return null
+            return outbound ? surface.concat(access) : access.concat(surface)
+        }
+
+        airLeg(a, b, modes, departure, best) {
+            const {terminals, paths} = this.aviation
+            // Ground access can use an enabled bicycle or car. Transit is
+            // compared separately, so a terminal's access path can be reused.
+            const accessModes = {car: modes.car, ferry: modes.ferry, bicycle: modes.bicycle}
+            const fast = modes.car ? 100 * KMH_PER_MPH : modes.ferry ? 50 * KMH_PER_MPH
+                : modes.bicycle ? SPEED.bike_lane : SPEED.walk
+            let limit = best ? routeSeconds(best) : Infinity
+            const exits = new Map(), entries = new Map()
+            const lowerBound = (point, terminal, outbound) => dist(point, terminal.point) < 0.01 ? 0
+                : secondsFor(dist(point, terminal.access.anchor), fast)
+                  + terminal.access[outbound ? "secondsIn" : "secondsOut"]
+            const enabled = paths.filter(path => modes[path.mode])
+            const groups = new Map()
+            for (const [id, terminal] of Object.entries(terminals)) {
+                const key = terminal.kind === "runway" ? terminal.name : id
+                if (!groups.has(key)) groups.set(key, [])
+                groups.get(key).push(id)
+            }
+            const nearest = (point, kind) => {
+                let best = [], distance = Infinity
+                for (const ids of groups.values()) {
+                    if (terminals[ids[0]].kind !== kind) continue
+                    const center = [0, 0]
+                    for (const id of ids) {
+                        center[0] += terminals[id].point[0] / ids.length
+                        center[1] += terminals[id].point[1] / ids.length
+                    }
+                    const meters = dist(point, center)
+                    if (meters < distance) { best = ids; distance = meters }
+                }
+                return new Set(best)
+            }
+            const selections = {}
+            for (const [mode, kind] of [["helicopter", "helipad"], ["plane", "runway"]]) {
+                if (modes[mode]) selections[mode] = [nearest(a, kind), nearest(b, kind)]
+            }
+            if (selections.helicopter) {
+                const [starts, ends] = selections.helicopter
+                const flights = paths.filter(path => path.mode === "helicopter")
+                if (!flights.some(path => starts.has(path.from) && ends.has(path.to))) {
+                    // A blocked direct flight may still have a nearby legal pair.
+                    // Rank existing links geometrically before doing any ground routing.
+                    let closest, distance = Infinity
+                    for (const path of flights) {
+                        const meters = dist(a, terminals[path.from].point) + dist(b, terminals[path.to].point)
+                        if (meters < distance) { closest = path; distance = meters }
+                    }
+                    if (closest) selections.helicopter = [new Set([closest.from]), new Set([closest.to])]
+                }
+            }
+            const candidates = paths.filter(path => {
+                const pair = selections[path.mode]
+                return pair && pair[0].has(path.from) && pair[1].has(path.to)
+            }).map(path => {
+                const air = routeSeconds(path.steps)
+                return {path, air, bound: lowerBound(a, terminals[path.from], true) + air
+                    + lowerBound(b, terminals[path.to], false)}
+            }).sort((a, b) => a.bound - b.bound)
+            for (const {path, air, bound} of candidates) {
+                if (bound >= limit) break
+                const from = terminals[path.from], to = terminals[path.to]
+                if (!entries.has(path.from)) entries.set(path.from, this.airAccess(a, from, accessModes, departure, true))
+                const entry = entries.get(path.from)
+                if (!entry) continue
+                const onArrival = routeSeconds(entry) + air
+                if (onArrival + lowerBound(b, to, false) >= limit) continue
+                const at = departure + onArrival * GAME_MS_PER_REAL_SECOND
+                if (!exits.has(path.to)) exits.set(path.to, this.airAccess(b, to, accessModes, at, false))
+                const exit = exits.get(path.to)
+                if (!exit || onArrival + routeSeconds(exit) >= limit) continue
+                const steps = path.steps.map(step => ({...step, mode: path.mode, name: "",
+                    flight: {action: step.action, runway: step.runway, heading: step.heading,
+                        departurePoint: from.name, arrivalPoint: to.name, ...(step.detour ? {detour: true} : {})}}))
+                best = [...entry, ...steps, ...exit]
+                limit = routeSeconds(best)
+            }
+            return best
+        }
+
+        surfaceLeg(a, b, modes, departure) {
+            const {boat} = modes
+            const cells = [this.cellFor(a), this.cellFor(b)]
+            if (boat && cells.every(cell => this.grid.cells[cell] === WATER)) {
+                // Nearby points in open water need no detour via the shipping network.
+                if (dist(a, b) > 512 && cells.every(cell => boat[cell])) {
+                    const crossing = this.boatLeg(a, b, boat, Infinity)
+                    if (crossing) return crossing
+                }
+                return this.directPath(a, b, this.openBuildings(...cells), boat)
+            }
+            const network = this.networkLeg(a, b, modes, departure)
+            if (!boat) {
+                if (network) return network
+                if (modes.car) throw new NoSurfaceRoute("gtageolib: no road route connects these places")
+                return this.directPath(a, b, this.openBuildings(...cells), null)
+            }
+            const limit = network ? routeSeconds(network) : Infinity
+            // Even a straight crossing at the maximum boat speed could not beat this route.
+            if (limit <= secondsFor(dist(a, b), SPEED.boat_lane)) return network
+            const crossing = this.boatLeg(a, b, boat, limit)
+            if (crossing && crossing.some(s => s.mode === "boat") && routeSeconds(crossing) < limit) return crossing
+            return network || this.directPath(a, b, this.openBuildings(...cells), boat)
         }
     }
 
-    // merge consecutive steps with the same mode and name
-    function addStep(steps, mode, name, meters, seconds, start, end, points) {
+    // Allow time to launch or land so a route avoids repeatedly switching at narrow shorelines.
+    const boatTransferSeconds = (from, to, boat) => boat && (from === "walk") !== (to === "walk") ? 20 : 0
+    const routeSeconds = steps => steps.reduce((s, x) => s + x.seconds + (x.wait || 0), 0)
+
+    function isManeuver(a, b, c) {
+        if (dist(a, b) < 2 || dist(b, c) < 2) return false
+        const east = b[0] - a[0], north = b[1] - a[1]
+        const nextEast = c[0] - b[0], nextNorth = c[1] - b[1]
+        const dot = east * nextEast + north * nextNorth
+        const cross = east * nextNorth - north * nextEast
+        return Math.abs(Math.atan2(cross, dot)) >= Math.PI / 4
+    }
+
+    // Merge consecutive steps with the same mode and name unless a maneuver starts here.
+    function addStep(steps, mode, name, meters, seconds, start, end, points, maneuver = false) {
         if (meters < 0.01) return
+        if (mode === "boat_lane") mode = "boat"
         const prior = steps[steps.length - 1]
-        if (prior && !prior.separate && !prior.line && prior.mode === mode && prior.name === name) {
+        if (!maneuver && prior && !prior.separate && !prior.line && prior.mode === mode && prior.name === name) {
             prior.meters += meters; prior.seconds += seconds; prior.end = end
             prior.points.push(...(points ? points.slice(1) : [end]))
             return
         }
-        steps.push({mode, name, meters, seconds, start, end, points: points ? points.slice() : [start, end]})
+        steps.push({mode, name, meters, seconds, start, end, points: points ? points.slice() : [start, end], maneuver})
     }
 
     const TRAVEL_MODE = {drive: "DRIVE", walk: "WALK", swim: "SWIM", bus: "TRANSIT", train: "TRANSIT", metro: "TRANSIT", ferry: "TRANSIT"}
@@ -1532,15 +2041,48 @@ inside Leonida; outside: the water body alone (or "International waters").
     const duration = s => Math.round(s * 10) / 10 + "s"
     const xy = p => [Math.round(p[0] * 100) / 100, Math.round(p[1] * 100) / 100]
 
+    // The seasonal date stays fixed when its clock rolls through midnight.
+    function advanceGameClock(day, minute, seconds, y) {
+        const rates = day.north && y >= day.boundaryY ? day.north : day.south
+        let ms = seconds * 1000
+        while (ms > 0) {
+            const whole = Math.floor(minute)
+            const rate = rates[((whole % 1440) + 1440) % 1440]
+            const remaining = rate * (whole + 1 - minute)
+            if (ms < remaining) return minute + ms / rate
+            ms -= remaining
+            minute = whole + 1
+        }
+        return minute
+    }
+
+    function gameClockAlong(day, minute, seconds, points) {
+        const lengths = points.slice(1).map((p, i) => dist(points[i], p))
+        const total = lengths.reduce((sum, length) => sum + length, 0)
+        if (!total) return advanceGameClock(day, minute, seconds, points[0][1])
+        lengths.forEach((length, i) => {
+            const a = points[i][1], b = points[i + 1][1]
+            const elapsed = seconds * length / total
+            const crossing = (day.boundaryY - a) / (b - a)
+            if (day.north && crossing > 0 && crossing < 1) {
+                minute = advanceGameClock(day, minute, elapsed * crossing, a)
+                minute = advanceGameClock(day, minute, elapsed * (1 - crossing), b)
+            } else {
+                minute = advanceGameClock(day, minute, elapsed, (a + b) / 2)
+            }
+        })
+        return minute
+    }
+
     // computeRoutes({origin: [x, y], destination: [x, y], intermediates: [[x, y], ...],
-    //   travelMode: "DRIVE" | "WALK" | "TRANSIT" (default DRIVE),
+    //   travelMode: "DRIVE" | "WALK" | "TRANSIT" | "MULTIMODAL" (default DRIVE),
     //   transitPreferences: {allowedTravelModes: ["BUS", "RAIL", "SUBWAY", "TRAIN", "FERRY"]} (default all),
-    //   routeModifiers: {avoidFerries}, departureTime (ms or ISO; default now),
+    //   routeModifiers: {avoidFerries, allowBoat, allowBicycle, allowHelicopter, allowPlane}, departureTime (ms or ISO; default now),
     //   timeType: "real" | "game" (durations and step times in real or game time; default real)})
     // -> {routes: [{legs: [{steps, distanceMeters, duration, startLocation, endLocation, startTime, endTime,
     //    polyline}], distanceMeters, duration, polyline, viewport, startTime, endTime}]}
     // Steps: distanceMeters, staticDuration, polyline {points: [[x, y], ...]} (not encoded), startLocation,
-    // endLocation, travelMode, startTime, endTime (gtadb), streetName, transitDetails (transit; with
+    // endLocation, travelMode, startTime, endTime (gtadb), streetName, waterBodyName, transitDetails (transit; with
     // intermediateStops [{name, location}]).
     Geo.prototype.computeRoutes = function (req) {
         if (!this.router) throw new Error("gtageolib: load with {routing: true} to compute routes")
@@ -1548,21 +2090,44 @@ inside Leonida; outside: the water body alone (or "International waters").
         const mode = (req.travelMode || "DRIVE").toUpperCase()
         const allowed = new Set((req.transitPreferences && req.transitPreferences.allowedTravelModes) || ["BUS", "RAIL", "SUBWAY", "TRAIN", "FERRY"])
         const avoidFerries = req.routeModifiers && req.routeModifiers.avoidFerries
-        const modes = {car: mode === "DRIVE", ferry: !avoidFerries && (mode !== "TRANSIT" || allowed.has("FERRY"))}
-        if (mode === "TRANSIT") {
+        const multimodal = mode === "MULTIMODAL"
+        const transit = mode === "TRANSIT" || multimodal
+        const modes = {car: mode === "DRIVE" || multimodal, compareWalking: multimodal,
+            ferry: !avoidFerries && (!transit || allowed.has("FERRY"))}
+        if (req.routeModifiers?.allowBoat === true) modes.boat = R.shippingGrid()
+        modes.bicycle = req.routeModifiers?.allowBicycle === true
+        modes.helicopter = req.routeModifiers?.allowHelicopter === true
+        modes.plane = req.routeModifiers?.allowPlane === true
+        if (transit) {
             modes.bus = allowed.has("BUS")
             modes.train = allowed.has("RAIL") || allowed.has("TRAIN")
             modes.metro = allowed.has("RAIL") || allowed.has("SUBWAY")
         }
+        const gameDate = req.gameClock && this.gameClock?.days.find(day => day.id === req.gameClock.date)
+        const gameStart = req.gameClock?.minute
+        if (req.gameClock && (!gameDate || !Number.isFinite(gameStart) || gameStart < 0)) {
+            throw new Error("gtageolib: gameClock needs a supported date and a nonnegative minute")
+        }
+        let gameMinute = gameStart
         const game = req.timeType === "game"
         const k = game ? GAME_MS_PER_REAL_SECOND / 1000 : 1   // seconds shown per real second
         const t0 = req.departureTime === undefined ? Date.now() : new Date(req.departureTime).getTime()
         const clock = s => new Date(t0 + s * 1000 * k).toISOString()   // the clock of the chosen time type
         const points = [req.origin, ...(req.intermediates || []), req.destination]
         let elapsed = 0   // real seconds since departure
+        let vehicleStart = null
+        if (R.vehicles && (modes.bus || modes.train || modes.metro)) {
+            const local = zoneParts(t0)
+            modes.vehicleDate = gameDate?.id || "02-07"
+            vehicleStart = R.vehicleClock(modes.vehicleDate, gameStart ?? local.h * 60 + local.mi + local.s / 60)
+        }
         const legs = []
         for (let i = 1; i < points.length; i++) {
-            const raw = R.leg(points[i - 1], points[i], modes, t0 + elapsed * GAME_MS_PER_REAL_SECOND)
+            const a = points[i - 1], b = points[i]
+            const samePoint = a[0] === b[0] && a[1] === b[1]
+            const offset = gameDate ? (gameMinute - gameStart) * 60000 : elapsed * GAME_MS_PER_REAL_SECOND
+            if (vehicleStart !== null) modes.vehicleElapsed = vehicleStart + elapsed
+            const raw = samePoint ? [] : R.leg(a, b, modes, t0 + offset)
             if (!raw) return {routes: [], status: "ZERO_RESULTS"}
             const steps = [], start = elapsed
             for (const s of raw) {
@@ -1571,7 +2136,15 @@ inside Leonida; outside: the water body alone (or "International waters").
                               polyline: {points: s.points.map(xy)}, startLocation: xy(s.points[0]),
                               endLocation: xy(s.points[s.points.length - 1]), travelMode: TRAVEL_MODE[s.mode] || s.mode.toUpperCase(),
                               startTime: clock(elapsed), endTime: clock(elapsed + s.seconds)}
-                if (s.name && !s.line) step.streetName = s.name
+                if (gameDate) {
+                    const waitStartMinute = gameMinute
+                    if (s.wait) gameMinute = advanceGameClock(gameDate, gameMinute, s.wait, s.points[0][1])
+                    const startMinute = gameMinute
+                    gameMinute = gameClockAlong(gameDate, gameMinute, s.seconds, s.points)
+                    step.gameClock = {waitStartMinute, startMinute, endMinute: gameMinute}
+                }
+                if (s.flight) step.aviationDetails = s.flight
+                if (s.name && !s.line) step[s.mode === "boat" ? "waterBodyName" : "streetName"] = s.name
                 if (s.line) {
                     const fromName = s.mode === "ferry" ? s.line.terminals[0].name : s.fromCall.station || s.fromCall.name || ""
                     const toName = s.mode === "ferry" ? s.line.terminals[1].name : s.toCall.station || s.toCall.name || ""
@@ -1587,16 +2160,18 @@ inside Leonida; outside: the water body alone (or "International waters").
                 elapsed += s.seconds
                 steps.push(step)
             }
-            const pts = steps.flatMap((s, j) => j ? s.polyline.points.slice(1) : s.polyline.points)
+            const pts = steps.length ? steps.flatMap((s, j) => j ? s.polyline.points.slice(1) : s.polyline.points) : [xy(a)]
             legs.push({steps, distanceMeters: steps.reduce((a, s) => a + s.distanceMeters, 0), duration: duration((elapsed - start) * k),
-                       startLocation: xy(points[i - 1]), endLocation: xy(points[i]), startTime: clock(start), endTime: clock(elapsed),
+                       startLocation: xy(a), endLocation: xy(b), startTime: clock(start), endTime: clock(elapsed),
                        polyline: {points: pts}})
         }
         const all = legs.flatMap(l => l.polyline.points)
         const xs = all.map(p => p[0]), ys = all.map(p => p[1])
         return {routes: [{legs, distanceMeters: legs.reduce((a, l) => a + l.distanceMeters, 0), duration: duration(elapsed * k),
                  polyline: {points: all}, viewport: {low: [Math.min(...xs), Math.min(...ys)], high: [Math.max(...xs), Math.max(...ys)]},
-                 startTime: clock(0), endTime: clock(elapsed), timeType: game ? "game" : "real"}], status: "OK"}
+                 startTime: clock(0), endTime: clock(elapsed), timeType: game ? "game" : "real",
+                 ...(gameDate ? {gameClock: {date: gameDate.id, startMinute: gameStart, endMinute: gameMinute}} : {})}],
+                 status: "OK"}
     }
 
     return {VERSION, load, Geo, encodePlusCode, decodePlusCode, inside, longStreetName, normalize}

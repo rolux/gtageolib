@@ -101,7 +101,7 @@
   },
   "routes": {
     "file": "routes.json",
-    "format": "JSON: classes, names, node_flags, roads {nodes, ways, gps_both_ways} (see make/make_routes.py); pruned (make/prune_routes.py: transit nodes and ramp and no-GPS boundaries kept, Douglas-Peucker 1.0 m)",
+    "format": "JSON: classes, names, node_flags, pavement {nodes, ways}, roads {nodes, ways, gps_both_ways}; roads pruned (make/prune_routes.py: transit and air access nodes and ramp, no-GPS, bike lane and land access boundaries kept, Douglas-Peucker 1.0 m)",
     "crs": "game meters, x east, y north, z up",
     "road_way": [
       "nodes",
@@ -117,9 +117,10 @@
       "Codex/L9/levels/navigation/roads.sqlite",
       "Codex/L9/levels/navigation/pedestrians.sqlite",
       "L9/paths/flags.md",
-      "L9/paths/street_names.csv"
+      "L9/paths/street_names.csv",
+      "data/geocoding.json"
     ],
-    "generated": "2026-12-29"
+    "generated": "2027-01-02"
   },
   "places": {
     "file": "places.json",
@@ -200,14 +201,18 @@
   },
   "schedules": {
     "file": "schedules.json",
-    "format": "JSON: service, lines [{mode, name, metro, overland, calls}], ferries (see make/make_schedules.py)",
+    "format": "JSON: lines with per-line headways, dwell, and passenger calls; ferries with crossings (see make/make_schedules.py)",
     "crs": "game meters, x east, y north",
     "generator": "make/make_schedules.py",
     "inputs": [
-      "gtadb.org/leonida/data/transit.json",
-      "gtadb.org/leonida/data/roads.json"
+      "gtadb.org/leonida/data/_old/transit.json",
+      "gtadb.org/leonida/data/_old/roads.json",
+      "projects/transit/schedules.json",
+      "projects/transit/shuttle_buses/shuttle_buses.json",
+      "data/routes.json",
+      "data/terrain_10m.bin"
     ],
-    "generated": "2026-12-17"
+    "generated": "2027-01-01"
   },
   "staticmaps": {
     "files": {
@@ -243,5 +248,21 @@
       "Codex/L9/pause_menu_map (decoders)"
     ],
     "generated": "2026-12-13"
+  },
+  "aviation": {
+    "file": "aviation.json",
+    "format": "JSON: terminals with walking access, helicopter and airplane tracks with sampled circular arcs; helicopter detours use a 50 m turn radius",
+    "generator": "make/make_aviation.py",
+    "crs": "game meters, x east, y north"
+  },
+  "game_clock": {
+    "file": "game_clock.json",
+    "format": "Eight dates with 1440 milliseconds-per-game-minute rates per solar zone",
+    "generator": "make/make_game_clock.py"
+  },
+  "transit_schedule": {
+    "file": "transit_schedule.json",
+    "format": "Passenger stop departure offsets and uninterrupted vehicle slot phases by seasonal date",
+    "generator": "make/make_transit_schedule.py"
   }
 }
